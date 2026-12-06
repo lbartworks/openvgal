@@ -12,7 +12,7 @@ The generator builds a complete, self-contained deployment package:
 
 1. User drops image folders into the generator (drop-zone wiring in `js/gallery-page.js`).
 2. Generator fetches `cdn/templates/catalog.json` and the selected style's GLBs.
-3. Each image is sized at a default 120 cm longest edge (cm preserved in the JSON); the user can adjust per-artwork in the [Customize editor](#customize-editor) before download.
+3. Each image is sized at a default 120 cm longest edge (cm preserved in the JSON); the user can adjust per-artwork in the [Customize editor](#customize-editor) before download. A `.glb` in a folder becomes a [3D object](gallery-json.md#3d-object-item-experimental) (experimental). See [3D objects](#3d-objects-experimental).
 4. Layout runs (`packIntoRooms`, see [Layout & Catalog](layout-and-catalog.md)) — overflow rooms spawn automatically.
 5. Everything is packaged into a ZIP:
 
@@ -45,6 +45,18 @@ After **Download ZIP** (or the JSON-only download), the generator opens `/ready.
 **Starting values.** A `File` handed to `buildGalleryJSON` may carry `file.openvgalStart = { width, metadata }`. `width` (cm) replaces the default 120 cm longest edge, with the height following from the image's aspect ratio. `metadata` replaces the title derived from the filename and is written as given. A file without it is sized and titled as above, so a gallery with no such file builds the same manifest as before.
 
 ---
+
+## 3D objects (experimental)
+
+A `.glb` dropped with a folder's images becomes a `3dfile` item in that folder's room.
+
+- **Screening:** the file must start with the binary glTF header. A broken one is listed with the rejected files.
+- **Measuring:** the generator loads the model once to read its footprint: width along its local x, depth along its front (local z).
+- **Placing:** the model takes a wall slot like an artwork as wide as it is. It stands on the floor in front of that slot, facing into the room, with 30 cm between its back and the wall (`MODEL_CLEARANCE_M`).
+- **Packing:** the file is copied into the ZIP next to the images and resolved the same way in the preview. The standard ZIP also carries `materials/studio.env`, which lights models.
+- **Customize:** a re-layout re-packs models with the images, so a template change carries them along.
+
+Not yet supported: moving a model by hand. The plan is floor drag with a snap-to-wall facing in placement mode, with no free rotation or scale handles. Models from the shared library are not copied into a standard ZIP; the generator only writes models from the gallery's own folders.
 
 ## Text panels
 
@@ -95,6 +107,8 @@ Add `?dev=1` to the viewer URL to skip the ZIP/generator round-trip and load the
 
 - `window.openvgal_location = '/examples'` — viewer reads `/examples/building_v2.json` and image folders directly.
 - `window.openvgal_cdn_base = '/cdn'` — templates and materials come from the local `cdn/` folder, not the deployed CDN.
+
+Add `&folder=<name>` to load `examples/<name>/building_v2.json` instead, a test gallery with its own manifest (e.g. `?dev=1&folder=vitrine_test`).
 
 `overlay.js` fetches `cdn_base + '/core/overlay.html'` first and falls back to local `overlay.html` if that 404s. `cdn/core/` is built by CI and is absent locally, so the fallback is what makes dev mode work end-to-end.
 

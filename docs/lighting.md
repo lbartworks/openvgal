@@ -138,6 +138,16 @@ Reflections are set up after the bake commits and the artworks are hung, and bou
 - **Lifetime.** Mirrors belong to the room. They are dropped when the visitor leaves and made fresh the next time the room loads. They re-render every frame, so a slider re-bake shows up on its own.
 - **No live material, no change.** A room without one creates no mirror and renders exactly as before.
 
+## Studio-lit objects (`IBL_` / `UNLIT_`)
+
+Some objects look better lit by an environment than by the bake, for example glass or polished metal. They are never baked: they need no UV2 and get no lightmap. They still block light in the bake, so they cast baked shadows on the room.
+
+- A material named `IBL_…` gets the studio environment (`materials/studio.env`) as its reflection texture, at `OVGAL_IBL_INTENSITY` (0.75). A material that already has a reflection texture keeps it.
+- A material named `UNLIT_…` is drawn unlit: its colour shows as authored.
+- Every mesh of an experimental [3D object](gallery-json.md#3d-object-item-experimental) is treated this way, whatever its material names. Its non-prefixed materials get the studio environment too.
+
+The environment texture is shared by the room and made again after a room change disposes it.
+
 ---
 
 ## See also

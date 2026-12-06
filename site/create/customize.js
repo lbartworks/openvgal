@@ -974,7 +974,8 @@ export function mountCustomize(hostEl, opts) {
     for (const roomName of allKeys) {
       const room = working[roomName];
       if (!room) continue;
-      const itemKeys = Object.keys(room).filter((k) => _isImage(room[k]));
+      // 3dfile models re-pack with the images, or a template change strands them.
+      const itemKeys = Object.keys(room).filter((k) => _isImage(room[k]) || (room[k] && room[k].resource_type === '3dfile'));
       if (itemKeys.length === 0) continue;
 
       // Snapshot entries before mutating, in case overflow needs the originals.

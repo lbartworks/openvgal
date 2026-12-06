@@ -16,6 +16,11 @@ const CANDIDATE_IMAGE_TYPES = IMAGE_TYPES.concat(
   ['tif', 'tiff', 'heic', 'heif', 'bmp', 'gif', 'avif', 'svg', 'jfif']
 );
 
+// "3dfile" items: a .glb in a folder becomes an object on the floor in front of a
+// wall slot, MODEL_CLEARANCE_M between its back and the wall.
+const MODEL_TYPES = ['glb'];
+const MODEL_CLEARANCE_M = 0.3;
+
 // Viewer convention: 1 babylon m = 120/2.5 cm. Mirror of room_builder_aux.js SCENE_M_PER_CM.
 const SCENE_M_PER_CM = 2.5 / 120;
 // Default longest edge for new artworks; produces 2.5 babylon m at scale.
@@ -358,6 +363,39 @@ async function extractOccupanciesFromGLB(templateUrl, scriptBase) {
   }
 }
 
+// === Model helpers ===
+
+// Footprint of a .glb as the viewer will stand it (unrotated, scale 1): widthM
+// along its local x (lies along the wall), depthM along its local z (its front).
+async function measureModelFile(file, scriptBase) {
+  await _ensureBabylonLoaded(scriptBase);
+  const engine = new BABYLON.NullEngine();
+  const scene = new BABYLON.Scene(engine);
+  const url = URL.createObjectURL(file);
+  try {
+    const container = await BABYLON.SceneLoader.LoadAssetContainerAsync(url, '', scene, null, '.glb');
+    container.addAllToScene();
+    const holder = new BABYLON.TransformNode('measure', scene);
+    container.rootNodes.forEach(function(n) { n.parent = holder; });
+    holder.computeWorldMatrix(true);
+    holder.getChildMeshes(false).forEach(function(m) { m.computeWorldMatrix(true); });
+    const b = holder.getHierarchyBoundingVectors(true);
+    const widthM = b.max.x - b.min.x, depthM = b.max.z - b.min.z;
+    if (!(widthM > 0) || !(depthM > 0)) throw new Error('no geometry');
+    return { widthM: widthM, depthM: depthM };
+  } finally {
+    URL.revokeObjectURL(url);
+    scene.dispose();
+    engine.dispose();
+  }
+}
+
+// A model stands off the wall slot by half its depth plus the clearance, on the floor.
+function modelLocation(pos, vec, depthM) {
+  const off = depthM / 2 + MODEL_CLEARANCE_M;
+  return '[' + (pos[0] + vec[0] * off).toFixed(3) + ',' + (pos[1] + vec[1] * off).toFixed(3) + ',0.000]';
+}
+
 // === Image helpers ===
 
 async function getImageDimensions(file) {
@@ -385,6 +423,17 @@ function filterImageFiles(files) {
   });
 }
 
+function isModelFile(file) {
+  return MODEL_TYPES.indexOf(fileExtension(file)) !== -1;
+}
+
+// Everything a folder contributes to its room: images and 3dfile models.
+function filterGalleryFiles(files) {
+  return Array.from(files).filter(function(file) {
+    return isModelFile(file) || IMAGE_TYPES.indexOf(fileExtension(file)) !== -1;
+  });
+}
+
 // Container sniff on the first bytes. An extension says nothing about what is
 // actually inside — a HEIC or TIFF renamed to .jpg passes every name check and
 // then fails to decode in the browser, which is how an image ends up in the ZIP
@@ -398,6 +447,11 @@ function isSupportedImageHeader(head) {
       head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46 &&   // 'RIFF'
       head[8] === 0x57 && head[9] === 0x45 && head[10] === 0x42 && head[11] === 0x50) return true; // 'WEBP'
   return false;
+}
+
+// Binary glTF: 'glTF' magic.
+function isGlbHeader(head) {
+  return head.length >= 4 && head[0] === 0x67 && head[1] === 0x6C && head[2] === 0x54 && head[3] === 0x46;
 }
 
 /**
@@ -414,6 +468,12 @@ async function screenImageFiles(files) {
   const rejected = [];
   for (const file of Array.from(files)) {
     const ext = fileExtension(file);
+    if (MODEL_TYPES.indexOf(ext) !== -1) {
+      let glb = false;
+      try { glb = isGlbHeader(new Uint8Array(await file.slice(0, 4).arrayBuffer())); } catch (e) { glb = false; }
+      if (glb) accepted.push(file); else rejected.push(file.name);
+      continue;
+    }
     if (CANDIDATE_IMAGE_TYPES.indexOf(ext) === -1) continue;
     let ok = false;
     if (IMAGE_TYPES.indexOf(ext) !== -1) {
@@ -566,7 +626,7 @@ async function buildGalleryJSON(galleries, onProgress, styleConfig, options) {
   }
 
   const topLevelCount = galleries.filter(function(g) {
-    return filterImageFiles(g.files).length > 0;
+    return filterGalleryFiles(g.files).length > 0;
   }).length;
 
   // Hub-less: one folder and the switch on means that folder's first room is the
@@ -628,7 +688,7 @@ async function buildGalleryJSON(galleries, onProgress, styleConfig, options) {
   let processedImages = 0;
 
   for (const gallery of galleries) {
-    const imageFiles = filterImageFiles(gallery.files);
+    const imageFiles = filterGalleryFiles(gallery.files);
     if (imageFiles.length === 0) continue;
 
     const galleryDisplayName = uniqueRoomName(gallery.name);
@@ -638,6 +698,17 @@ async function buildGalleryJSON(galleries, onProgress, styleConfig, options) {
 
     const items = [];
     for (const file of imageFiles) {
+      if (isModelFile(file)) {
+        try {
+          const fp = await measureModelFile(file, scriptBase);
+          items.push({ file: file, name: file.name, model: true, widthM: fp.widthM, depthM: fp.depthM });
+        } catch (e) {
+          console.warn('Skipping model ' + file.name + ': ' + e.message);
+        }
+        processedImages++;
+        if (onProgress) onProgress(processedImages, totalImages, 'Loading ' + file.name + '...');
+        continue;
+      }
       try {
         const dims = await getImageDimensions(file);
         // A file may arrive with a starting width (cm) and starting metadata,
@@ -687,6 +758,20 @@ async function buildGalleryJSON(galleries, onProgress, styleConfig, options) {
         const vec = room.vectors[k];
         const title = key;
         key = freeKey(building[galleryName], key);
+        if (item.model) {
+          // width/depth: footprint in cm (same unit as images), what a relayout re-packs by.
+          building[galleryName][key] = {
+            resource: resourcePath,
+            resource_type: '3dfile',
+            width: (item.widthM / SCENE_M_PER_CM).toFixed(2),
+            depth: (item.depthM / SCENE_M_PER_CM).toFixed(2),
+            scale: '1',
+            location: modelLocation(pos, vec, item.depthM),
+            vector: '[' + vec[0].toFixed(1) + ',' + vec[1].toFixed(1) + ']',
+            metadata: title
+          };
+          return;
+        }
         building[galleryName][key] = {
           resource: resourcePath,
           resource_type: 'image',
@@ -778,10 +863,13 @@ async function relayoutRoom(roomEntries, styleConfig, settings, options) {
         const it = items[origIdx];
         const pos = room.positions[k];
         const vec = room.vectors[k];
+        const isModel = it.entry.resource_type === '3dfile';
         return {
           key: it.key,
           entry: it.entry,
-          location: '[' + pos[0].toFixed(3) + ',' + pos[1].toFixed(3) + ',' + pos[2].toFixed(3) + ']',
+          location: isModel
+            ? modelLocation(pos, vec, parseFloat(it.entry.depth || 0) * SCENE_M_PER_CM)
+            : '[' + pos[0].toFixed(3) + ',' + pos[1].toFixed(3) + ',' + pos[2].toFixed(3) + ']',
           vector: '[' + vec[0].toFixed(1) + ',' + vec[1].toFixed(1) + ']'
         };
       })
@@ -789,7 +877,7 @@ async function relayoutRoom(roomEntries, styleConfig, settings, options) {
   });
 }
 
-// Every path the manifest references as artwork.
+// Every path the manifest references as artwork (images and gallery-folder models).
 function collectImagePaths(config) {
   const paths = new Set();
   for (const roomName of Object.keys(config || {})) {
@@ -797,7 +885,7 @@ function collectImagePaths(config) {
     if (!room || typeof room !== 'object') continue;
     for (const key of Object.keys(room)) {
       const entry = room[key];
-      if (entry && typeof entry === 'object' && entry.resource_type === 'image' && entry.resource) {
+      if (entry && typeof entry === 'object' && (entry.resource_type === 'image' || entry.resource_type === '3dfile') && entry.resource) {
         paths.add(entry.resource);
       }
     }
@@ -818,7 +906,7 @@ function buildFileMap(galleries, config) {
   const fileMap = {};
   for (const gallery of galleries) {
     const folderName = gallery.folderName || gallery.name;
-    const imageFiles = filterImageFiles(gallery.files);
+    const imageFiles = filterGalleryFiles(gallery.files);
     for (const file of imageFiles) {
       // NFC: macOS file pickers give decomposed names (e + U+0301); servers and
       // unzip tools usually store composed ones, so the manifest URL must match.

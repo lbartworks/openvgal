@@ -136,6 +136,8 @@ Cancel restores the layout and sends:
 
 Both close the mode. The script (`placement.js`) is only loaded when `placement=1` is set: CDN copy first, local copy as the fallback.
 
+**3D objects (experimental).** `3dfile` items are shown but cannot be selected or moved; the mode edits images only. Planned: floor drag (writes `location`) with the facing snapped away from the nearest wall (writes `vector`), clamped to the room and clear of doors. No free rotation or scale handles.
+
 ---
 
 ## Contact icon

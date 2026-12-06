@@ -67,7 +67,7 @@ The top level is a flat map of hall name → hall object. Order is not significa
 
 ## Level 3 — Items
 
-Every item is either an **artwork** or a **door**, distinguished by `resource_type`.
+Every item is an **artwork**, a **door** or (experimental) a **3D object**, distinguished by `resource_type`.
 
 ### Door item
 
@@ -104,6 +104,41 @@ A door connects the current hall to another hall. The `resource` names the desti
 | `metadata` | Artwork sheet and plaque text: a `"Title\nSubtitle"` string, or an object with info fields. See [Metadata](#metadata-title-subtitle-and-info-fields). |
 
 Supported image formats: `jpg`, `jpeg`, `png`, `webp`.
+
+### 3D object item (experimental)
+
+A `.glb` model standing on the floor, such as a vitrine or a sculpture.
+
+```json
+"vitrine": {
+  "resource": "/gallery1/vitrine_white.glb",
+  "resource_type": "3dfile",
+  "width": "60.48",
+  "depth": "29.76",
+  "scale": "1",
+  "location": "[4.0,-14.2,0.0]",
+  "vector": "[0.0,1.0]",
+  "metadata": "Vitrine\nTest exhibit"
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `resource` | Starting with `/`: from the gallery's own folders, like images. A bare file name loads from the shared model library (`models/` next to `templates/`). |
+| `location` | `[x, y, z]` as for artworks. `z` is ignored: the model always stands on the floor. |
+| `vector` | The direction the model's front faces. Its front is glTF +Z (Blender −Y). |
+| `scale` | Optional uniform scale, default `1`. |
+| `width`, `depth` | Footprint in cm, written by the generator. The viewer ignores them; a re-layout packs by them. |
+| `metadata` | One info box for the whole model, same format as artworks. |
+
+In the viewer:
+
+- The model loads with the room template, before the bake, so it casts baked shadows. It is not baked itself: its materials are lit by the studio environment (see [Lighting → Studio-lit objects](lighting.md#studio-lit-objects-ibl_--unlit_)).
+- Lights and cameras inside the GLB are dropped.
+- Visitors collide with one invisible box around the model. Clicking any part of it moves the camera in front of it at eye height and opens its info box.
+- Leaving the room disposes the model with the rest of the room.
+
+Limits for now: only rooms built on a template show models. Placement mode shows them but cannot move them. Mesh names starting with `d_` would be taken for doors, and `BJS_` materials are swapped for the shared ones, as in templates.
 
 ---
 

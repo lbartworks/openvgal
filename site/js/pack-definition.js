@@ -49,6 +49,7 @@
   // ship without their material, so the pack takes the whole folder instead.
   // When a file is added to cdn/materials/, add it here too.
   var MATERIALS = [
+    'materials/studio.env',
     'materials/BJS_PBRmidgrey.json',
     'materials/BJS_PBRwhite.json',
     'materials/BJS_asphalt1k.json',

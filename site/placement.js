@@ -267,6 +267,9 @@
 			a.mesh.actionManager = null;
 			room.arts.push(a);
 		});
+		// 3D objects are not editable here; mute their fly-to click too.
+		room.models = scene.meshes.filter(function (m) { return m.metadata && m.metadata.ovgal_model && m.actionManager; });
+		room.models.forEach(function (m) { m.savedActionManager = m.actionManager; m.actionManager = null; });
 		room.occs = occs;
 		thumbs = {};
 		updateOverlaps();
@@ -277,6 +280,9 @@
 		if (!room) return;
 		if (restoreActions) room.arts.forEach(function (a) {
 			if (!a.mesh.isDisposed()) a.mesh.actionManager = a.savedActionManager;
+		});
+		if (restoreActions) room.models.forEach(function (m) {
+			if (!m.isDisposed()) m.actionManager = m.savedActionManager;
 		});
 		select(null);
 		closePicker();
