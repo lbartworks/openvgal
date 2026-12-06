@@ -990,6 +990,38 @@ function _ensureAOMaterials(scene) {
 	_ovgal_bake.aoMat = amat;
 }
 
+// Studio-lit objects skip the lightmap bake but stay occluders (they cast baked
+// shadows). Two sources: template meshes whose material is named IBL_* / UNLIT_*,
+// and every mesh of a manifest "3dfile" item (metadata.ovgal_model). UNLIT_* renders
+// as authored (texture x vertex colour); the rest are lit by a fixed neutral studio
+// environment map (materials/studio.env), keeping real 3D shading and reflections
+// without depending on the room's spots.
+var _ovgal_ibl = null;
+var OVGAL_IBL_INTENSITY = 0.75;
+function _getStudioEnv(scene) {
+	if (!_ovgal_ibl || _ovgal_ibl.getScene() !== scene || scene.textures.indexOf(_ovgal_ibl) < 0) {
+		_ovgal_ibl = BABYLON.CubeTexture.CreateFromPrefilteredData(materials_folder + '/studio.env', scene);
+		_ovgal_ibl.name = 'ovgal_studio_env';
+	}
+	return _ovgal_ibl;
+}
+function applyStudioMaterial(mat, scene) {
+	if (/^UNLIT_/.test(mat.name || '')) {
+		if ('unlit' in mat) mat.unlit = true;                            // PBRMaterial
+		else if ('disableLighting' in mat) mat.disableLighting = true;   // StandardMaterial
+	} else if ('reflectionTexture' in mat && !mat.reflectionTexture) {
+		mat.reflectionTexture = _getStudioEnv(scene);
+		if ('environmentIntensity' in mat) mat.environmentIntensity = OVGAL_IBL_INTENSITY;
+	}
+}
+function _isStudioLitMesh(m) {
+	var mat = m.material;
+	var isModel = !!(m.metadata && m.metadata.ovgal_model);
+	if (!isModel && !(mat && /^(IBL|UNLIT)_/.test(mat.name || ''))) return false;
+	if (mat) applyStudioMaterial(mat, m.getScene());
+	return true;
+}
+
 // A room surface the bake covers (shadow caster, AO receiver, lightmap target):
 // any visible mesh that isn't a template helper. Shared by every bake pass so the
 // skip list can't drift between them. Doors (d_) are helpers too — invisible click
@@ -1760,6 +1792,7 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 	var meshes = scene.meshes.filter(function (m) {
 		if (!_isBakeableMesh(m) || _isTextPanelMesh(m)) return false;
 		if (m.material && /glow/i.test(m.material.name || '')) return false;
+		if (_isStudioLitMesh(m)) return false;   // IBL_/UNLIT_ and model meshes: never baked
 		if (!m.isVerticesDataPresent || !m.isVerticesDataPresent(BABYLON.VertexBuffer.UV2Kind)) return false;
 		return true;
 	});

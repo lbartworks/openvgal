@@ -278,6 +278,8 @@
 		container.meshes.forEach(function (m) {
 			if (!bakeable(m)) return;
 			if (m.material && /glow/i.test(m.material.name || '')) return;
+			// IBL_/UNLIT_ objects are never baked (see openvgal-lighting.js), so they need no UV2.
+			if (m.material && /^(IBL|UNLIT)_/.test(m.material.name || '')) return;
 			// Only real surfaces are receivers; geometry-less nodes (glTF __root__,
 			// empties) pass the name predicate but never get lightmapped.
 			if (!m.isVerticesDataPresent || !m.isVerticesDataPresent(BABYLON.VertexBuffer.PositionKind)) return;
@@ -608,6 +610,10 @@
 							temp_assetcontainer.addAllToScene();
 							if (typeof ovgMark === 'function') ovgMark('template added to scene');
 
+							// "3dfile" items join the room now, like template geometry: before
+							// the BJS_ material pass and the bake, so they cast baked shadows.
+							if (typeof load_models === 'function') await load_models(config_file_content, current_gallery, scene);
+
 							// check BJS materials
 							const n_meshes=scene.meshes.length-1;
 							for (var i in scene.meshes) {
@@ -711,6 +717,19 @@
 					// them into invisible walls right where the panels are, trapping
 					// the camera. They play no role once artworks are placed, so skip.
 					if (mesh.name.startsWith('Occupancy_')) { mesh.checkCollisions = false; return; }
+					// "3dfile" items: only their invisible box collider blocks the camera;
+					// a click on any visible part opens the item's one info box.
+					if (mesh.metadata && mesh.metadata.ovgal_model) {
+						mesh.checkCollisions = !!mesh.metadata.ovgal_collider;
+						if (!mesh.metadata.ovgal_collider) {
+							const model_name = mesh.metadata.ovgal_model;
+							mesh.actionManager = new BABYLON.ActionManager();
+							mesh.actionManager.registerAction(new BABYLON.ExecuteCodeAction(
+								BABYLON.ActionManager.OnPickTrigger,
+								function () { if (typeof CB_model_picked === 'function') CB_model_picked(model_name); }));
+						}
+						return;
+					}
 					// "_nocol" in a mesh name opts it out of collisions (walk-through
 					// props like benches). includes(), not endsWith(): multi-material
 					// nodes load as "<name>_primitiveN" children.

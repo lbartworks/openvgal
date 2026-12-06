@@ -521,10 +521,12 @@
 		// Dev mode: serve repo root via static server, point viewer at examples/ + cdn/
 		// Usage: from repo root run `python -m http.server 8080`, open
 		//   http://localhost:8080/site/viewer.html?dev=1
+		// &folder=<name> loads examples/<name>/ instead (a test gallery of its own).
 		if (urlParams.get('dev') === '1') {
-			window.openvgal_location = '/examples';
+			const folder = (urlParams.get('folder') || '').replace(/[^\w-]/g, '');
+			window.openvgal_location = folder ? '/examples/' + folder : '/examples';
 			window.openvgal_cdn_base = '/cdn';
-			console.log('Dev mode: location=/examples, cdn=/cdn');
+			console.log('Dev mode: location=' + window.openvgal_location + ', cdn=/cdn');
 		}
 	})();
 

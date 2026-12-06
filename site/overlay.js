@@ -438,7 +438,31 @@ function setLikeState(liked) {
 
 function openArtworkSheet(idx) {
 	const pose = getArtworkPose(idx);
-	if (!pose || !document.getElementById('ovg-sheet')) return;
+	if (pose) showSheet(pose.meta, pose.item);
+}
+
+// "3dfile" items: a click snaps the camera in front of the model, like an artwork,
+// aimed at the centre of its collider box, then opens its sheet.
+function CB_model_picked(name) {
+	const gallery = config_file_content && config_file_content[current_gallery];
+	const item = gallery && gallery[name];
+	if (!item) return;
+	const collider = scene.getMeshByName('col_model_' + name);
+	if (collider) {
+		const v = JSON.parse(item.vector || '[0,1]');
+		const front = new BABYLON.Vector3(v[0], 0, v[1]).normalize();
+		const target = collider.position.clone();
+		const camera = scene.activeCamera;
+		camera.position = target.add(front.scale(window.innerWidth > 600 ? 4 : 6));
+		camera.position.y = Math.max(target.y, 2.0);   // artwork eye height; looks down into low models
+		camera.setTarget(target);
+	}
+	if (item.metadata) showSheet(artworkMetadata(item), item);
+}
+
+function showSheet(meta, item) {
+	if (!document.getElementById('ovg-sheet')) return;
+	const pose = { meta: meta, item: item };
 	sheetTitle = pose.meta.title || '';
 	document.getElementById('ovg-sheet-title').textContent = pose.meta.title;
 	const sub = document.getElementById('ovg-sheet-subtitle');

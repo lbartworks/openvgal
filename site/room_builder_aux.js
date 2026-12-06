@@ -506,6 +506,62 @@ var artwork_texture = function(url, material, scene, onLoaded, alpha){
 	img.src = url;
 };
 
+// Manifest "3dfile" items: a GLB placed like an image (location + vector, optional
+// uniform scale), standing on the floor whatever its location z. A resource starting
+// with "/" loads from the gallery's own folder, like images ("/gallery1/bust.glb");
+// a bare file name from the shared library, <cdn>/models/ ("vitrine_white.glb").
+// Called with the template, before the bake, so models cast baked shadows; their own
+// meshes are studio-lit and never baked (see _isStudioLitMesh). They are plain scene
+// content, so the room dispose on navigation takes them and their materials too.
+async function load_models(config_file, room_name, scene) {
+	var gallery = config_file[room_name];
+	var names = Object.keys(gallery).filter(key => gallery[key]["resource_type"] == "3dfile");
+	var library = (cdn_base ? cdn_base : openvgal_location) + '/models/';
+	await Promise.all(names.map(async function (name) {
+		var item = gallery[name];
+		var res = String(item["resource"] || '');
+		var url = res.startsWith('/') ? window.resolveImageUrl(res) : library + res;
+		var split = url.startsWith('blob:') ? 0 : url.lastIndexOf('/') + 1;
+		var container;
+		try {
+			container = await BABYLON.SceneLoader.LoadAssetContainerAsync(url.slice(0, split), url.slice(split), scene, null, '.glb');
+		} catch (e) {
+			console.error('[openvgal] model "' + name + '" failed to load from ' + url, e);
+			return;
+		}
+		// a model brings no lights or cameras into the room
+		container.lights.forEach(l => l.dispose());
+		container.lights.length = 0;
+		container.cameras.forEach(c => c.dispose());
+		container.cameras.length = 0;
+		container.meshes.forEach(m => { m.metadata = Object.assign({}, m.metadata, { ovgal_model: name }); });
+		if (typeof applyStudioMaterial === 'function') container.materials.forEach(mat => applyStudioMaterial(mat, scene));
+		container.addAllToScene();
+
+		var holder = new BABYLON.TransformNode('model_' + name, scene);
+		container.rootNodes.forEach(n => { n.parent = holder; });
+		var location = JSON.parse(item["location"] || '[0,0,0]');
+		var vector = JSON.parse(item["vector"] || '[0,1]');
+		holder.scaling.setAll(Number(item["scale"]) || 1);
+		//the model's front (+Z in Babylon, -Y in Blender) faces the vector; y and z are flipped
+		holder.rotation.y = Math.atan2(vector[0], vector[1]);
+		holder.position.set(location[0], 0, location[1]);
+		holder.computeWorldMatrix(true);
+		holder.getChildMeshes(false).forEach(m => m.computeWorldMatrix(true));
+		var bounds = holder.getHierarchyBoundingVectors(true);
+		var lift = -bounds.min.y;   // snap the model's lowest point to the floor
+		holder.position.y += lift;
+
+		// visitors collide with one invisible box around the model, not its triangles
+		var size = bounds.max.subtract(bounds.min);
+		var collider = BABYLON.MeshBuilder.CreateBox('col_model_' + name, { width: size.x, height: size.y, depth: size.z }, scene);
+		collider.position = bounds.min.add(bounds.max).scale(0.5);
+		collider.position.y += lift;
+		collider.isVisible = false;
+		collider.metadata = { ovgal_model: name, ovgal_collider: true };
+	}));
+}
+
 function populate_template(config_file, room_name,scene){
 
     var showPlaques = config_file["Technical"]["show_plaques"] === true;
