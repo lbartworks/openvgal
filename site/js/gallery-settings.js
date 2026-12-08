@@ -19,6 +19,7 @@ var GallerySettings = (function() {
     // looks exactly as frames did before the picker existed.
     frame_color: '#f9f9f9',
     skip_hub: false,
+    one_room_per_gallery: false,
     title: '',
     description: ''
   };
@@ -196,6 +197,9 @@ var GallerySettings = (function() {
     section.appendChild(_toggleRow('gs-skip-hub', 'skip_hub',
       'Skip the entrance hall',
       'Open straight into the gallery. Single folder only, and the brand sign in the hall goes with it'));
+    section.appendChild(_toggleRow('gs-one-room', 'one_room_per_gallery',
+      'One room per gallery',
+      'Each folder hangs in a single room — no overflow rooms. Artworks shrink to fit the largest room when they would not otherwise fit'));
     section.appendChild(_musicRow());
     containerEl.appendChild(section);
     _mounted = true;
@@ -352,7 +356,8 @@ var GallerySettings = (function() {
       show_plaques: _state.show_plaques,
       show_frames: _state.show_frames,
       frame_color: _state.frame_color,
-      skip_hub: _state.skip_hub
+      skip_hub: _state.skip_hub,
+      one_room_per_gallery: _state.one_room_per_gallery
     };
   }
 
