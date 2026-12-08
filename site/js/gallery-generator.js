@@ -816,6 +816,97 @@ async function buildGalleryJSON(galleries, onProgress, styleConfig, options) {
   return building;
 }
 
+/**
+ * Build journey.json data (docs/journey-map.md) from the same folders a
+ * gallery was built from: every image file the manifest placed, with GPS
+ * coordinates and capture time read from its JPEG EXIF, sorted into journey
+ * order (capture time ascending; untimed photos last, in path order).
+ *
+ * This is the producer half of the journey format. External producers — an
+ * Immich integration in a hosting backend, say — write the same shape and
+ * journey.html renders it unchanged; nothing here knows about Immich.
+ *
+ * @param {Array}  galleries – [{ name, folderName, files }] as buildGalleryJSON
+ * @param {Object} config    – the built manifest, for titles and to limit the
+ *                             journey to photos the layout actually placed
+ * @returns {Promise<{title, description, photos: Array<{resource,title,description?,lat,lon,taken}>, skipped: number}>}
+ *   `skipped` counts placed image files with no usable GPS fix; it is a
+ *   build-time report and is stripped from the shipped journey.json.
+ */
+async function buildJourneyJSON(galleries, config) {
+  config = config || {};
+  const placed = (config && Object.keys(config).length) ? collectImagePaths(config) : null;
+
+  const titleByResource = {};
+  const descriptionByResource = {};
+  if (placed) {
+    for (const roomName of Object.keys(config)) {
+      if (roomName === 'Technical') continue;
+      const room = config[roomName];
+      if (!room || typeof room !== 'object') continue;
+      for (const key of Object.keys(room)) {
+        const entry = room[key];
+        if (!entry || entry.resource_type !== 'image' || !entry.resource) continue;
+        // Manifest metadata doubles as the journey caption: string form is
+        // "Title\nSubtitle…", object form carries title/subtitle fields.
+        // Journey description = everything after the title line (or the
+        // subtitle), so words typed in Customize land on the map unchanged.
+        let title = '', description = '';
+        if (typeof entry.metadata === 'string') {
+          const lines = entry.metadata.split('\n');
+          title = lines[0].replace(/^ID\s*#\d+\s*/, '');
+          description = lines.slice(1).join('\n').trim();
+        } else if (entry.metadata && typeof entry.metadata === 'object') {
+          if (typeof entry.metadata.title === 'string') title = entry.metadata.title;
+          if (typeof entry.metadata.subtitle === 'string') description = entry.metadata.subtitle.trim();
+        }
+        if (title) titleByResource[entry.resource] = title;
+        if (description) descriptionByResource[entry.resource] = description;
+      }
+    }
+  }
+
+  const photos = [];
+  let skipped = 0;
+  for (const gallery of galleries || []) {
+    const folderName = gallery.folderName || gallery.name;
+    for (const file of filterGalleryFiles(gallery.files || [])) {
+      if (isModelFile(file)) continue;
+      const resource = ('/' + folderName + '/' + file.name).normalize('NFC');
+      if (placed && !placed.has(resource)) continue;
+      const geo = (typeof ExifGeo !== 'undefined' && ExifGeo.geoFromFile)
+        ? await ExifGeo.geoFromFile(file)
+        : { lat: null, lon: null, taken: null };
+      if (geo.lat == null || geo.lon == null) { skipped++; continue; }
+      const baseName = file.name.replace(/\.[^/.]+$/, '').replace(SEQUENCE_PREFIX, '');
+      const photo = {
+        resource: resource,
+        title: titleByResource[resource] || baseName,
+        lat: geo.lat,
+        lon: geo.lon,
+        taken: geo.taken || null
+      };
+      if (descriptionByResource[resource]) photo.description = descriptionByResource[resource];
+      photos.push(photo);
+    }
+  }
+
+  photos.sort(function(a, b) {
+    if (a.taken && b.taken) return a.taken < b.taken ? -1 : (a.taken > b.taken ? 1 : 0);
+    if (a.taken) return -1;
+    if (b.taken) return 1;
+    return a.resource < b.resource ? -1 : (a.resource > b.resource ? 1 : 0);
+  });
+
+  const technical = config.Technical || {};
+  return {
+    title: typeof technical.title === 'string' ? technical.title : '',
+    description: typeof technical.description === 'string' ? technical.description : '',
+    photos: photos,
+    skipped: skipped
+  };
+}
+
 function _resolveStyleKey(catalog, styleConfig) {
   if (!styleConfig) return Object.keys(catalog.styles)[0];
   // Caller passed a style entry directly — reverse-look the key. The caller's
@@ -932,6 +1023,7 @@ function downloadJSON(data, filename) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     buildGalleryJSON,
+    buildJourneyJSON,
     relayoutRoom,
     loadCatalog,
     packIntoRooms,

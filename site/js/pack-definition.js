@@ -113,6 +113,8 @@
   // name under viewerBase and the destination path inside the pack.
   var VIEWER_FILES = [
     'viewer.html',
+    'journey.html',
+    'journey.js',
     'openvgal-viewer.js',
     'openvgal-lighting.js',
     'room_builder_aux.js',
@@ -261,13 +263,16 @@
 
   function readmeFull(config) {
     var folders = galleryFolders(config);
+    var journey = (config.Technical && config.Technical.journey)
+      ? '\nThis gallery also includes a journey map: open journey.html to see the GPS-tagged photos plotted in travel order on a map (needs an internet connection for map tiles).\n'
+      : '';
     return '# OpenVGAL Virtual Gallery\n\n' +
       'Your virtual 3D art gallery is ready to deploy!\n\n' +
       '## Quick Start\n\n' +
       '1. Extract this ZIP to your web server folder\n' +
       '2. Open viewer.html in a browser (or serve with any web server)\n\n' +
       'Your images are already included in the ZIP under these folders:\n' +
-      folders.map(function(k) { return '- ' + k + '/'; }).join('\n') + '\n\n' +
+      folders.map(function(k) { return '- ' + k + '/'; }).join('\n') + journey + '\n\n' +
       '## Folder Structure\n\n```\nyour-gallery/\n' +
       '├── viewer.html         # Main viewer\n' +
       '├── building_v2.json    # Gallery configuration\n' +
@@ -366,6 +371,20 @@
     return music.replace(/^(\.\/|\/)+/, '');
   }
 
+  // journey.json ships as built, minus the generator's build-time `skipped`
+  // count (photos with no GPS fix) — a report for the builder's UI, not data
+  // for the map page. The rest is the documented format (docs/journey-map.md):
+  // external producers (a host's Immich integration) write the same shape.
+  function journeyText(journey) {
+    var copy = JSON.parse(JSON.stringify(journey));
+    delete copy.skipped;
+    return JSON.stringify(copy, null, 2);
+  }
+
+  function hasJourney(opts) {
+    return !!(opts.journey && opts.journey.photos && opts.journey.photos.length);
+  }
+
   function manifestText(config) {
     var music = config && config.Technical && config.Technical.music;
     if (typeof music === 'string' && isAbsoluteUrl(music)) {
@@ -456,6 +475,13 @@
    *   galleryName  {string}   optional, only to name the gallery in errors
    *   cdnBase      {string}   prefix for templates/materials, no trailing slash
    *   viewerBase   {string}   prefix for engine files, WITH trailing slash
+   *   journey      {object}   optional journey.json contents (docs/journey-map.md).
+   *                           Absent/empty: no journey entries in any flavor —
+   *                           packs are byte-identical to before. Present: full
+   *                           bundles journey.html/js (viewer files) + journey.json,
+   *                           cdn references the CDN core copies + journey.json,
+   *                           cloud carries journey.json alone (the kernel data,
+   *                           for a host to render however it likes).
    * @returns {object[]} ordered entries
    * @throws  {Error}    'full' flavor whose style cannot be resolved
    */
@@ -464,6 +490,8 @@
     var config = opts.config;
     var images = imageEntries(opts.imagePaths || [], config);
     var cdnBase = opts.cdnBase || '';
+
+    var journey = hasJourney(opts) ? [inlineEntry('journey.json', journeyText(opts.journey), 'Added')] : [];
 
     if (flavor === 'full') {
       var styleConfig = opts.styleConfig && opts.styleConfig.root
@@ -476,14 +504,16 @@
         images,
         [inlineEntry('declarations.js', DECLARATIONS_JS, 'Created')],
         [inlineEntry('building_v2.json', manifestText(config), 'Added')],
+        journey,
         [inlineEntry('README.md', readmeFull(config), 'Added')]
       );
     }
 
     // cloud: the kernel alone — every family referenced, nothing else bundled.
+    // A journey travels as data only: the host renders the map (ours or its own).
     if (flavor === 'cloud') {
       return [inlineEntry('building_v2.json', manifestText(config), 'Added')]
-        .concat(images);
+        .concat(journey, images);
     }
 
     // cdn: the thin-client pack.
@@ -491,6 +521,11 @@
       [inlineEntry('index.html', cdnIndexHtml(cdnBase), 'Created')],
       [inlineEntry('building_v2.json', manifestText(config), 'Added')],
       images,
+      hasJourney(opts) ? [
+        remoteEntry('journey.html', cdnBase + '/core/journey.html', false),
+        remoteEntry('journey.js', cdnBase + '/core/journey.js', false)
+      ] : [],
+      journey,
       [inlineEntry('README.md', readmeCdn(config), 'Added')]
     );
   }
@@ -507,6 +542,7 @@
     readmeCdn: readmeCdn,
     cdnIndexHtml: cdnIndexHtml,
     musicPath: musicPath,
+    journeyText: journeyText,
     describe: describe
   };
 })(typeof window !== 'undefined' ? window : globalThis);

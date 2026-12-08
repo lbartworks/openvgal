@@ -26,6 +26,9 @@ on:
       - 'site/fonts/**'
       - 'site/css/brand.css'
       - 'site/viewer.html'
+      - 'site/journey.html'
+      - 'site/journey.js'
+      - 'site/js/exif-geo.js'
       - 'site/icons/**'
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -45,6 +48,7 @@ jobs:
           cp site/js/style-picker.js cdn/core/js/
           cp site/js/pack-definition.js cdn/core/js/
           cp site/js/gallery-generator.js cdn/core/js/
+          cp site/js/exif-geo.js cdn/core/js/
           cp site/js/text-panel.js cdn/core/js/
           cp site/fonts/* cdn/core/fonts/
           cp site/css/brand.css cdn/core/
@@ -61,6 +65,7 @@ jobs:
           cp site/babylonjs.loaders.min.js cdn/core/
           cp site/earcut.min.js cdn/core/
           cp site/droid-sans-regular.json cdn/core/
+          cp site/journey.js cdn/core/
           cp -r site/icons/* cdn/core/icons/
 
           # Build CDN viewer.html with absolute CDN script paths
@@ -75,6 +80,10 @@ jobs:
             -e "s|src='openvgal-lighting.js'|src='${CDN}/openvgal-lighting.js'|" \
             -e "s|href=\"overlay.css\"|href=\"${CDN}/overlay.css\"|" \
             site/viewer.html > cdn/core/viewer.html
+          # Journey page: same treatment — its script resolves from the CDN core.
+          sed \
+            -e "s|src=\"journey.js\"|src=\"${CDN}/journey.js\"|" \
+            site/journey.html > cdn/core/journey.html
 
       - uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:

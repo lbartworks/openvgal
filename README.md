@@ -323,6 +323,7 @@ It depends on which mode you used. The standard generator produces a fully self-
 - [ ] Support for VR devices
 - [x] Support for lightmaps — baked at load time for template galleries (v4) ([early experiments](https://www.youtube.com/watch?v=mZzMPlagnQk))
 - [ ] Alternative hall templates beyond rectangular halls
+- [x] Journey map — GPS photos plotted on a geographic map in travel order (`journey.html` in every pack; the non-hall presentation, see docs/journey-map.md)
 - [x] Code to detect overlapping artwork or erroneous configurations (v3.4)
 - [ ] Logo upload in the generator (currently: replace `materials/logo.png` manually)
 - [x] Occupancy-driven layout via `Occupancy_*` planes + `catalog.json` (v3.4)
