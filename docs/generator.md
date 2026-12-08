@@ -79,6 +79,12 @@ Another front end can instead pass the result to the generator as [starting valu
 
 ---
 
+## Journey map
+
+When placed photos carry GPS EXIF (JPEGs downloaded from Immich keep theirs), the build also produces `journey.json` — the geotagged photos in capture order — and the pack ships the standalone map page (`journey.html`) beside the viewer: photos plotted on OpenStreetMap tiles as a route, no rectangular hall involved. The result section's **Journey map** button previews it like the 3D preview; `Technical.journey` records that the manifest was built with one. Format, pack flavors and the external-producer contract are documented in [Journey Map](journey-map.md). Sharing a pack shares exact photo coordinates — see the privacy note there.
+
+---
+
 ## Customize editor
 
 `site/create/customize.html` + `customize.js` load on demand the first time the user clicks **Customize**. The editor mounts inside the result section, hides the rest of the page while open, and operates on a **deep copy** of the generated JSON — so closing without re-laying-out leaves the underlying state untouched.

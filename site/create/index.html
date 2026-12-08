@@ -700,6 +700,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9M16.5 3.5a2.121 2.121 0 113 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
           Customize
         </button>
+        <button class="btn btn-default" id="journeyBtn" style="display:none">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 20l-5.5-2.5v-13L9 7l6-2.5L20.5 7v13L15 17.5 9 20zm0 0V7m6-2.5v13"/></svg>
+          Journey map
+        </button>
         <button class="btn btn-primary" id="downloadZipBtn">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
           Download ZIP
@@ -751,6 +755,7 @@
   <script src="../js/gallery-settings.js"></script>
   <script src="../js/pack-definition.js"></script>
   <script src="../js/style-picker.js"></script>
+  <script src="../js/exif-geo.js"></script>
   <script src="../js/gallery-generator.js"></script>
   <script src="../js/gallery-page.js"></script>
   <script src="../js/text-panel.js"></script>
@@ -837,6 +842,7 @@
     // State
     const galleries = [];
     let generatedJSON = null;
+    let generatedJourney = null;
 
     // Advisory resolution guard: warn when an image's longest side exceeds this.
     const RESOLUTION_WARN_PX = 1600;
@@ -870,6 +876,7 @@
     const downloadBtn = document.getElementById('downloadBtn');
     const downloadZipBtn = document.getElementById('downloadZipBtn');
     const previewBtn = document.getElementById('previewBtn');
+    const journeyBtn = document.getElementById('journeyBtn');
     const jsonPreview = document.getElementById('jsonPreview');
     const statGalleries = document.getElementById('statGalleries');
     const statImages = document.getElementById('statImages');
@@ -918,6 +925,14 @@
         // the manifest so the pack carries exactly what the layout placed —
         // anything the builder dropped must not ship in the archive either.
         window.openvgal_fileMap = buildFileMap(galleries, generatedJSON);
+
+        // Journey map data: GPS + capture time from the placed photos' EXIF.
+        // No geotagged photo → no journey.json in the pack, nothing changes.
+        applyExhibition(generatedJSON);
+        generatedJourney = await buildJourneyJSON(galleries, generatedJSON);
+        if (generatedJourney.photos.length && generatedJSON.Technical) {
+          generatedJSON.Technical.journey = true;
+        }
 
         // Show results
         showResults();
@@ -1121,7 +1136,8 @@
         // the picker can change after Generate without rebuilding the rooms.
         catalog: StylePicker.getCatalog(),
         cdnBase: CDN_BASE,
-        viewerBase: '../'
+        viewerBase: '../',
+        journey: (generatedJourney && generatedJourney.photos.length) ? generatedJourney : null
       });
 
       // Reserve the final slice of the 0-100 range for generateAsync (below),
@@ -1309,6 +1325,16 @@
             Object.keys(czFiles).forEach(function(p) { if (!usedPaths.has(p)) delete czFiles[p]; });
           }
           window.openvgal_fileMap = czFiles;
+          // Titles may have changed in Customize; rebuild the journey data so
+          // the map, the pack and Technical.journey all match the edited manifest.
+          if (typeof buildJourneyJSON === 'function') {
+            buildJourneyJSON(galleries, generatedJSON).then(function(j) {
+              generatedJourney = j;
+              if (j.photos.length && generatedJSON.Technical) generatedJSON.Technical.journey = true;
+              journeyBtn.style.display = j.photos.length ? '' : 'none';
+              jsonPreview.textContent = JSON.stringify(generatedJSON, null, 2);
+            }).catch(function(e) { console.warn('Journey rebuild after Customize failed:', e); });
+          }
           jsonPreview.textContent = JSON.stringify(generatedJSON, null, 2);
           _czApi.unmount();
           _czApi = null;
@@ -1338,6 +1364,14 @@
       previewBtn: previewBtn,
       getJSON: function() { applyExhibition(generatedJSON); applyMusic(generatedJSON); return withSequencePrefixes(generatedJSON); },
       getFileMap: function() { return window.openvgal_fileMap && packSources(); }
+    });
+
+    // Journey map preview: same overlay contract as the 3D preview, with the
+    // journey data handed over on window (journey.js reads it in preview mode).
+    journeyBtn.addEventListener('click', function() {
+      if (!generatedJourney || !generatedJourney.photos.length) return;
+      window.openvgal_journey = generatedJourney;
+      openPreview('../journey.html?preview=iframe');
     });
 
     // Interactive placement (OIP-0013 phase 4a): try-only. The viewer works on a
@@ -1375,6 +1409,7 @@
     function markResultStaleIfGenerated() {
       if (!generatedJSON) return;
       generatedJSON = null;
+      generatedJourney = null;
       GalleryPage.clearStaleResultUI(resultSection);
     }
 
@@ -1703,6 +1738,7 @@
 
     function showResults() {
       resultSection.style.display = 'block';
+      journeyBtn.style.display = (generatedJourney && generatedJourney.photos.length) ? '' : 'none';
       var stats = GalleryPage.computeStats(generatedJSON);
       statGalleries.textContent = stats.galleryCount;
       statImages.textContent = stats.imageCount;

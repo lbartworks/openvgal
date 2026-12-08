@@ -130,6 +130,7 @@ function loadEngine() {
   runSiteScript('babylonjs.loaders.min.js');
   globalThis.BABYLON.Logger.LogLevels = globalThis.BABYLON.Logger.WarningLogLevel | globalThis.BABYLON.Logger.ErrorLogLevel;
   runSiteScript('js/gallery-settings.js');
+  runSiteScript('js/exif-geo.js');
   runSiteScript('js/pack-definition.js');
 
   loaded = {

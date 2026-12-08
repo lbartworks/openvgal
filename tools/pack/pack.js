@@ -97,8 +97,14 @@ async function main() {
   if (galleries.length === 0) fail('no subfolder of ' + root + ' holds a usable image');
 
   const config = await generator.buildGalleryJSON(galleries, null, styleConfig, { cdnBase: cdnBase });
+  const journey = await generator.buildJourneyJSON(galleries, config);
+  if (journey.photos.length) config.Technical.journey = true;
   const fileMap = generator.buildFileMap(galleries, config);
-  const entries = pack.describe('cloud', { config: config, imagePaths: Object.keys(fileMap) });
+  const entries = pack.describe('cloud', {
+    config: config,
+    imagePaths: Object.keys(fileMap),
+    journey: journey.photos.length ? journey : null
+  });
 
   const zip = new JSZip();
   for (const entry of entries) {
@@ -117,7 +123,8 @@ async function main() {
 
   const rooms = Object.keys(config).filter(function(k) { return k !== 'Technical' && k !== 'root' && !/^root#/.test(k); });
   console.log('Wrote ' + args.values.out + ': ' + rooms.length + ' room(s), ' +
-    Object.keys(fileMap).length + ' image(s), style ' + args.values.style);
+    Object.keys(fileMap).length + ' image(s), style ' + args.values.style +
+    (journey.photos.length ? ', journey with ' + journey.photos.length + ' geotagged photo(s)' : ''));
 }
 
 main().catch(function(e) { fail(e && e.stack || String(e)); });

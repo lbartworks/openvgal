@@ -14,6 +14,7 @@ A gallery is a tree of halls described by a single `building_v2.json` file. The 
 | **[Creating Custom Templates](docs/creating-templates.md)** | Authoring GLB templates — required meshes, materials, lighting, styles, and full-gallery GLBs. |
 | **[Layout & Catalog](docs/layout-and-catalog.md)** | `catalog.json` schema and the occupancy-driven packing algorithm. |
 | **[Viewer & Runtime](docs/viewer-runtime.md)** | Viewer engine, material system, path resolution, preview mode. |
+| **[Journey Map](docs/journey-map.md)** | GPS photos plotted on a map as a journey — `journey.json` format, the standalone map page, and how external producers (e.g. an Immich integration) feed it. |
 | **[Lighting](docs/lighting.md)** | Why and how the v4 in-browser lightmap bake works — splash/sun/fixture light models, shadows, AO. |
 
 ---
