@@ -13,7 +13,7 @@ The generator builds a complete, self-contained deployment package:
 1. User drops image folders into the generator (drop-zone wiring in `js/gallery-page.js`).
 2. Generator fetches `cdn/templates/catalog.json` and the selected style's GLBs.
 3. Each image is sized at a default 120 cm longest edge (cm preserved in the JSON); the user can adjust per-artwork in the [Customize editor](#customize-editor) before download. A `.glb` in a folder becomes a [3D object](gallery-json.md#3d-object-item-experimental) (experimental). See [3D objects](#3d-objects-experimental).
-4. Layout runs (`packIntoRooms`, see [Layout & Catalog](layout-and-catalog.md)) — overflow rooms spawn automatically.
+4. Layout runs (`packIntoRooms`, see [Layout & Catalog](layout-and-catalog.md)) — overflow rooms spawn automatically, unless **One room per gallery** is on in Gallery settings: then each folder hangs in a single room (one folder → entrance hall, one door, one room with the photos; several folders → one door per folder, every room holding its photos), artworks shrinking uniformly to fit the largest room when needed. A Customize re-layout of a one-room manifest (`Technical.one_room_per_gallery`) keeps each room to itself, writing shrunk sizes back into the entries.
 5. Everything is packaged into a ZIP:
 
 ```
