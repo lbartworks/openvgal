@@ -376,7 +376,7 @@
 
 	    var startRenderLoop = function (engine, canvas) {
             engine.runRenderLoop(function () {
-                if (sceneToRender && sceneToRender.activeCamera) {
+                if (sceneToRender && sceneToRender.activeCamera && !sceneToRender._ovgalSkipRender) {
                     sceneToRender.render();
                 }
             });

@@ -494,7 +494,19 @@ function _ensureBakeMaterial(scene) {
 		"  gl_Position = vec4(clip, 0.0, 1.0);\n" +
 		"}\n";
 
+	// The voxel grid is read with an explicit LOD. An implicit-gradient texture2D inside
+	// the march's branch lets the D3D compiler (Chrome on Windows) flatten the branch
+	// and run the 192-step loop for every shadowed texel even though none take it
+	// (~8x mesh-pass cost). The grid has no mips, so LOD 0 reads the same value.
+	// Babylon rewrites texture2DLodEXT to textureLod on WebGL2; WebGL1 needs the
+	// extension, and without it falls back to the old implicit fetch.
+	var eng = scene.getEngine();
+	var lodOK = eng.webGLVersion > 1 || !!eng.getCaps().textureLOD;
+	var lodHeader = (lodOK && eng.webGLVersion < 2) ? "#extension GL_EXT_shader_texture_lod : enable\n" : "";
+	var gridFetch = lodOK ? "texture2DLodEXT(aoGrid, gUV, 0.0)" : "texture2D(aoGrid, gUV)";
+
 	BABYLON.Effect.ShadersStore["ovgalBakeFragmentShader"] =
+		lodHeader +
 		"precision highp float;\n" +
 		"varying vec3 vPositionW;\n" +
 		"varying vec3 vNormalW;\n" +
@@ -523,7 +535,8 @@ function _ensureBakeMaterial(scene) {
 		"  float ty = floor(vc.z / gridTile.x);\n" +
 		"  float px = tx * gridN.x + vc.x + 0.5;\n" +
 		"  float py = ty * gridN.y + vc.y + 0.5;\n" +
-		"  return texture2D(aoGrid, vec2(px / gridTile.z, py / gridTile.w)).r;\n" +
+		"  vec2 gUV = vec2(px / gridTile.z, py / gridTile.w);\n" +
+		"  return " + gridFetch + ".r;\n" +
 		"}\n" +
 		// Coverage fallback for texels outside a light's depth-map frustum, which used
 		// to return "fully lit" (light leaked through walls into neighbouring rooms).
@@ -1492,8 +1505,19 @@ function _runBakeSetup() {
 
 	// Occupancy grid for the out-of-frustum voxel-shadow fallback (built by
 	// _buildAOGrid before the first _runBake; aoParams.z gates the shader path).
+	// The march is only reachable for a splash whose shadow frustum (2*outer +
+	// margin) hits BAKE_SHADOW_FOV_CAP: rect faces and the sun ortho map cover
+	// everything they light. Gating it off otherwise skips ~1.3 s of dead
+	// shader work (ANGLE flattens the branch) with an identical bake.
+	var marchNeeded = false;
+	for (var i = 0; i < b.lights.length; i++) {
+		var L = b.lights[i];
+		if (L.scale || L.sun) continue;
+		var outer = Math.acos((typeof L.cosOuter === 'number') ? L.cosOuter : b.cosOuter);
+		if (2 * outer + BAKE_SHADOW_FOV_MARGIN > BAKE_SHADOW_FOV_CAP) { marchNeeded = true; break; }
+	}
 	var g = b.aoGrid;
-	var gridOK = (g && b.aoGridTex) ? 1 : 0;
+	var gridOK = (g && b.aoGridTex && marchNeeded) ? 1 : 0;
 	m.setVector4("aoParams", new BABYLON.Vector4(b.aoStrength, gridOK ? g.vs : 1, gridOK, 0));
 	if (gridOK) {
 		m.setVector3("gridMin", new BABYLON.Vector3(g.min.x, g.min.y, g.min.z));
@@ -1727,7 +1751,90 @@ function setupLiveReflections() {
  * (alongside the splash / shadow setup), before material freeze.
  * @param {BABYLON.Scene} scene
  */
+// Bake profiling. GPU work is asynchronous, so each phase boundary forces the GPU to
+// finish (1-pixel readback) before reading the clock; otherwise a phase would only
+// measure command submission. ?bakeprofile=1 also splits shadow-map renders from
+// accumulation and lists the slowest meshes. Off by default: the syncs cost time.
+var BAKE_PROFILE = /[?&]bakeprofile=1\b/.test(location.search);
+var _bakeSyncPx = new Uint8Array(4);
+
+// Per-render GPU timing for ?bakeprofile. Brackets each render with a TIME_ELAPSED
+// query, which doesn't stall the pipeline (a GPU sync per render inflated accumulate
+// ~2.5x). Where the extension is missing (WebGL1, most non-Chromium browsers) it
+// falls back to that sync, and the log says so. One query is open at a time:
+// begin/end must not nest.
+function _bakeProfiler(engine) {
+	var gl = engine && engine._gl;
+	var ext = (gl && engine.webGLVersion > 1) ? gl.getExtension('EXT_disjoint_timer_query_webgl2') : null;
+	var pending = [], totals = {}, cur = null, t0 = 0;
+	return {
+		method: ext ? "GPU timer queries" : "GPU sync per render (inflated)",
+		begin: function (key) {
+			cur = { key: key };
+			if (ext) { cur.q = gl.createQuery(); gl.beginQuery(ext.TIME_ELAPSED_EXT, cur.q); }
+			else { _bakeGpuSync(engine); t0 = performance.now(); }
+		},
+		end: function () {
+			if (ext) { gl.endQuery(ext.TIME_ELAPSED_EXT); pending.push(cur); }
+			else { _bakeGpuSync(engine); totals[cur.key] = (totals[cur.key] || 0) + performance.now() - t0; }
+			cur = null;
+		},
+		// Query results only arrive after control returns to the event loop, so poll
+		// across frames. Resolves to { key: ms }, or null if the timings are unusable.
+		collect: async function (yieldFn) {
+			for (var tries = 0; pending.length && tries < 120; tries++) {
+				pending = pending.filter(function (p) {
+					if (!gl.getQueryParameter(p.q, gl.QUERY_RESULT_AVAILABLE)) return true;
+					totals[p.key] = (totals[p.key] || 0) + gl.getQueryParameter(p.q, gl.QUERY_RESULT) / 1e6;
+					gl.deleteQuery(p.q);
+					return false;
+				});
+				if (pending.length) await yieldFn();
+			}
+			if (pending.length) {
+				console.warn("Lightmap bake profile: " + pending.length + " timer queries never resolved");
+				pending.forEach(function (p) { gl.deleteQuery(p.q); });
+				return null;
+			}
+			if (ext && gl.getParameter(ext.GPU_DISJOINT_EXT)) {
+				console.warn("Lightmap bake profile: GPU timer disjoint (power/clock change), timings unreliable");
+				return null;
+			}
+			return totals;
+		}
+	};
+}
+
+function _bakeGpuSync(engine) {
+	var gl = engine && engine._gl;
+	if (!gl) return;
+	if (engine._currentFramebuffer) { gl.finish(); return; }
+	gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, _bakeSyncPx);
+}
+
+function _bakeTimer(engine) {
+	if (!BAKE_PROFILE) return { mark: function () {}, yielded: function () {}, report: function () {} };
+	var t0 = performance.now(), last = t0, rows = [], yields = 0, perYield = [];
+	return {
+		// Close the current phase: wait for the GPU, then record elapsed time.
+		mark: function (name) {
+			_bakeGpuSync(engine);
+			var now = performance.now();
+			rows.push(name + " " + Math.round(now - last));
+			last = now;
+		},
+		// Time spent waiting on paints/frames is not bake work: keep it out of the phase.
+		yielded: function (ms) { last += ms; yields += ms; perYield.push(Math.round(ms)); },
+		report: function (header) {
+			console.log("Lightmap bake timing (ms) " + header + ": " + rows.join(" · ")
+				+ " | wall " + Math.round(performance.now() - t0)
+				+ " incl. " + Math.round(yields) + " paint/frame waits [" + perYield.join(", ") + "]");
+		}
+	};
+}
+
 function setupLightmapBake(scene, onComplete, onProgress) {
+	var timer = _bakeTimer(scene.getEngine());
 	// Fired once the bake has committed (or on any early abort), so the caller can
 	// close its "Setting up lights" progress. Runs exactly once per invocation.
 	var done = (function () {
@@ -1798,6 +1905,8 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 	});
 
 	meshes.forEach(function (m) { _bakeMesh(scene, m); });
+	timer.mark("setup");
+	var frameWait0 = performance.now();
 
 	// Render the per-light depth maps, then commit the accumulation. Deferred one
 	// frame so the engine/camera are fully ready, and the two shader effects are
@@ -1810,8 +1919,10 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 		// Double rAF straddles a paint; setTimeout is the fallback if rAF is missing.
 		var paintYield = function () {
 			return new Promise(function (res) {
+				// rAF fires just before a paint; the setTimeout task runs right after it,
+				// so the bar is on screen after ~1 frame instead of the 2 a double rAF costs.
 				if (typeof requestAnimationFrame === 'function') {
-					requestAnimationFrame(function () { requestAnimationFrame(res); });
+					requestAnimationFrame(function () { setTimeout(res, 0); });
 				} else {
 					setTimeout(res, 0);
 				}
@@ -1819,6 +1930,11 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 		};
 
 		scene.onAfterRenderObservable.addOnce(function () {
+			timer.yielded(performance.now() - frameWait0);
+			// The loader hides the canvas for the rest of the bake: tell the viewer's
+			// render loop to skip scene.render() so each paint wait doesn't also redraw
+			// the whole (unseen, all-lights-live) gallery.
+			scene._ovgalSkipRender = true;
 			var anyMesh = _ovgal_bake.baked[0].mesh;
 			Promise.all([
 				_ovgal_bake.depthMat.forceCompilationAsync(anyMesh),
@@ -1831,14 +1947,28 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 				// (paintYield) BEFORE entering the phase. Unpaced mode (slider re-bakes)
 				// runs synchronously.
 				var paced = (typeof onProgress === 'function');
+				var engine = scene.getEngine();
+				var prof = null;
+				timer.mark("compile");
+				// Progress step: bump the bar, let it paint, keep the wait out of the timings.
+				var step = async function (pct) {
+					if (!paced) return;
+					report(pct);
+					var y0 = performance.now();
+					await paintYield();
+					timer.yielded(performance.now() - y0);
+				};
 
-				if (paced) { report(45); await paintYield(); }
+				await step(45);
 				_buildShadowMaps(scene);
-				if (paced) { report(60); await paintYield(); }
+				timer.mark("pass-setup");
+				await step(60);
 				_buildAOGrid(scene);
-				if (paced) { report(74); await paintYield(); }
+				timer.mark("ao-grid");
+				await step(74);
 				_runAO();
-				if (paced) { report(82); await paintYield(); }
+				timer.mark("ao-render");
+				await step(82);
 
 				if (paced && _runBakeSetup()) {
 					// The bake cost is (meshes × light-passes), and a room can be heavy in
@@ -1851,33 +1981,66 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 					var total = P * list.length;
 					var unit_ = 0;
 					list.forEach(function (it) { if (it.view) it.view.unfreeze(); });
+					// ?bakeprofile=1: GPU time of shadow-map renders vs per-mesh accumulation.
+					prof = BAKE_PROFILE ? _bakeProfiler(engine) : null;
 					var last_ = performance.now();
 					for (var k = 0; k < P; k++) {
-						_bindBakePass(k);
+						if (prof) prof.begin(" shadow");   // leading space: can't clash with a mesh name
+						_bindBakePass(k);   // renders this pass's shadow map
+						if (prof) prof.end();
 						for (var j = 0; j < list.length; j++) {
+							if (prof) prof.begin(list[j].mesh.name);
 							_renderBakePassForMesh(list[j], k);
+							if (prof) prof.end();
 							unit_++;
 							// ~120 ms of work per visible step: smooth bar, ~15% overhead.
 							if (performance.now() - last_ > 120) {
 								report(82 + Math.round(17 * unit_ / total));   // 82 -> 99
+								if (prof) _bakeGpuSync(engine);   // profiling: keep GPU work out of the wait
+								var y0 = performance.now();
 								await paintYield();
+								timer.yielded(performance.now() - y0);
 								last_ = performance.now();
 							}
 						}
 					}
+					timer.mark("accumulate");
 					list.forEach(_commitBakeView);
 					_freeBakeScratch();
+					timer.mark("commit");
 				} else {
 					_runBake();
+					timer.mark("accumulate+commit");
 				}
+				timer.report("(" + _ovgal_bake.baked.length + " mesh(es) @ " + _ovgal_bake.size
+					+ "², " + _ovgal_bake.passes.length + " pass(es))");
 
 				var g = _ovgal_bake.aoGrid;
 				console.log("Lightmap bake: committed " + _ovgal_bake.passes.length
 					+ " shadow map(s), AO grid " + g.Nx + "x" + g.Ny + "x" + g.Nz
 					+ " (voxel " + g.vs.toFixed(3) + "m)");
+				scene._ovgalSkipRender = false;
 				done();
+
+				// Resolved after done() so polling the timer queries never delays the room.
+				if (prof) {
+					var tot = await prof.collect(paintYield);
+					if (tot) {
+						var names = Object.keys(tot).filter(function (n) { return n !== " shadow"; });
+						var meshSum = names.reduce(function (s, n) { return s + tot[n]; }, 0);
+						var slow = names
+							.sort(function (a, b2) { return tot[b2] - tot[a]; })
+							.slice(0, 5)
+							.map(function (n) { return n + " " + Math.round(tot[n]); });
+						console.log("Lightmap bake profile (ms, " + prof.method
+							+ "): shadow maps "
+							+ Math.round(tot[" shadow"] || 0) + " + mesh passes " + Math.round(meshSum)
+							+ " over " + _ovgal_bake.passes.length + " pass(es); slowest meshes: " + slow.join(", "));
+					}
+				}
 			}).catch(function (e) {
 				console.warn("Lightmap bake: shader compile failed", e);
+				scene._ovgalSkipRender = false;
 				done();
 			});
 		});
