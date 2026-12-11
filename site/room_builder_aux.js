@@ -669,6 +669,7 @@ function populate_template(config_file, room_name,scene){
 	
 	//locate doors in the json file
 	var renamed_doors=0;
+	var spare_doors=[];
 	dict_items=Object.keys(gallery).filter(key => gallery[key]["resource_type"]== "door");
 	max_doors=dict_items.length;
 	
@@ -683,9 +684,8 @@ function populate_template(config_file, room_name,scene){
 		}
 		
 		if (regul_exp_door.test(mesh.name)){
-			if (renamed_doors >= max_doors){ //delete the door from the mesh
-				mesh.name="dummydoor" + renamed_doors;
-								
+			if (renamed_doors >= max_doors){ //spare placeholder this room doesn't use: removed after the loop
+				spare_doors.push(mesh);
 			} else {
 				mesh.name="d_" + dict_items[renamed_doors] + "_" + renamed_doors;
 				normals = mesh.getVerticesData(BABYLON.VertexBuffer.NormalKind);
@@ -698,6 +698,8 @@ function populate_template(config_file, room_name,scene){
 			renamed_doors++;
 		}
 	});
+	// Disposed outside the loop: disposing mutates scene.meshes mid-iteration.
+	spare_doors.forEach((mesh) => mesh.dispose());
 	
 	if (renamed_doors < max_doors){
 		console.log("ERROR: Some doors in the json are not present in the template");

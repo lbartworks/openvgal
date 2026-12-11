@@ -791,12 +791,12 @@ function _ensureLmDilateShader() {
 		"}\n";
 }
 
-// Seam-filled lightmap for one live mesh. Renders once; _commitBakeView points it
+// Seam-filled copy of one lightmap, for its live meshes. Renders once; _commitBakeView points it
 // at the final bake buffer and re-arms it after every bake.
-function _makeLiveLightmap(scene, mesh, source) {
+function _makeLiveLightmap(scene, name, source) {
 	var b = _ovgal_bake;
 	_ensureLmDilateShader();
-	var t = new BABYLON.ProceduralTexture("liveLM_" + mesh.name, b.size, "ovgalLmDilate", scene,
+	var t = new BABYLON.ProceduralTexture("liveLM_" + name, b.size, "ovgalLmDilate", scene,
 		null, false, false, BABYLON.Constants.TEXTURETYPE_HALF_FLOAT);
 	t.refreshRate = 0;
 	t.wrapU = BABYLON.Texture.CLAMP_ADDRESSMODE;
@@ -1348,7 +1348,7 @@ function _buildAOGrid(scene) {
 function _runAO() {
 	var b = _ovgal_bake;
 	var m = b.aoMat;
-	if (!b.aoGrid || b.baked.length === 0) return;
+	if (!b.aoGrid || b.lightmaps.length === 0) return;
 	var g = b.aoGrid;
 
 	var dirs = _bakeAODirs();
@@ -1362,16 +1362,16 @@ function _runAO() {
 	// stepLen = one voxel per march step (radius caps how many actually run).
 	m.setVector4("aoParams", new BABYLON.Vector4(b.aoRadius, b.aoBias, g.vs, g.vs));
 
-	b.baked.forEach(function (it) { it.aoBuffer.render(); });
+	b.lightmaps.forEach(function (lm) { lm.aoBuffer.render(); });
 }
 
 // One half-float ping-pong accumulation target for a mesh. Module level (rather
 // than a closure in _bakeMesh) so _restoreBakeScratch can rebuild whichever half
 // _freeBakeScratch dropped after the last bake committed.
-function _makeBakeBuf(mesh, tag) {
+function _makeBakeBuf(lm, tag) {
 	var b = _ovgal_bake;
 	var rtt = new BABYLON.RenderTargetTexture(
-		"bakeRTT_" + mesh.name + "_" + tag, b.size, b.scene,
+		"bakeRTT_" + lm.name + "_" + tag, b.size, b.scene,
 		false,                                      // generateMipMaps
 		true,                                       // doNotChangeAspectRatio
 		BABYLON.Constants.TEXTURETYPE_HALF_FLOAT);  // float accumulation target
@@ -1385,15 +1385,64 @@ function _makeBakeBuf(mesh, tag) {
 	// (no hardware bleed of black into the lit edge) — we do our own filtering.
 	rtt.clearColor = new BABYLON.Color4(0, 0, 0, 0);
 	rtt.updateSamplingMode(BABYLON.Texture.NEAREST_SAMPLINGMODE);
-	rtt.renderList = [mesh];
-	rtt.setMaterialForRendering(mesh, b.material);  // draw this mesh with the bake shader
+	rtt.renderList = lm.meshes.slice();
+	lm.meshes.forEach(function (m) { rtt.setMaterialForRendering(m, b.material); });  // bake shader
 	return rtt;
 }
 
-// Allocate a mesh's two ping-pong half-float RTTs + its debug view material.
-// Content is rendered later by _runBake (these are driven manually, NOT added to
-// scene.customRenderTargets — we don't want per-frame auto-refresh).
-function _bakeMesh(scene, mesh) {
+// glTF splits a multi-material mesh into sibling primitives (<name>_primitiveN under
+// one parent node) that share a single UV2 layout, so they bake into one lightmap
+// instead of one each. Any other mesh is its own group.
+function _groupLightmapMeshes(meshes) {
+	var groups = [], byKey = {};
+	meshes.forEach(function (m) {
+		var match = /^(.*)_primitive\d+$/.exec(m.name);
+		if (!match || !m.parent) { groups.push([m]); return; }
+		var key = m.parent.uniqueId + "/" + match[1];
+		if (!byKey[key]) { byKey[key] = []; groups.push(byKey[key]); }
+		byKey[key].push(m);
+	});
+	return groups;
+}
+
+// One lightmap (two ping-pong buffers + AO buffer) shared by a group of meshes.
+// Reused on a re-bake when every mesh still points at the same lightmap.
+function _bakeLightmap(scene, meshes) {
+	var b = _ovgal_bake;
+	var md = meshes[0].metadata && meshes[0].metadata.ovgal_bake;
+	var old = md && md.lm;
+	if (old && old.meshes.length === meshes.length && meshes.every(function (m) {
+		return m.metadata && m.metadata.ovgal_bake && m.metadata.ovgal_bake.lm === old;
+	})) {
+		b.lightmaps.push(old);
+		return old;
+	}
+
+	var lm = { name: meshes[0].name.replace(/_primitive\d+$/, ""), meshes: meshes, liveLM: null };
+	lm.buffers = [_makeBakeBuf(lm, "A"), _makeBakeBuf(lm, "B")];
+
+	// AO buffer (.r = ambient occlusion). Lower res than the lightmap — AO is
+	// low-frequency, and the main bake upsamples it via UV2 bilinear.
+	var aoBuffer = new BABYLON.RenderTargetTexture(
+		"bakeAORTT_" + lm.name, BAKE_AO_BUF, scene,
+		false, true, BABYLON.Constants.TEXTURETYPE_HALF_FLOAT);
+	aoBuffer.wrapU = BABYLON.Texture.CLAMP_ADDRESSMODE;
+	aoBuffer.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
+	aoBuffer.clearColor = new BABYLON.Color4(0, 0, 0, 1);
+	aoBuffer.coordinatesIndex = 1;
+	aoBuffer.renderList = meshes.slice();
+	meshes.forEach(function (m) { aoBuffer.setMaterialForRendering(m, b.aoMat); });
+	lm.aoBuffer = aoBuffer;
+
+	b.lightmaps.push(lm);
+	return lm;
+}
+
+// Give a mesh its display material, reading the lightmap lm it shares with its
+// group (see _bakeLightmap). The lightmap content is rendered later by _runBake
+// (its buffers are driven manually, NOT added to scene.customRenderTargets — we
+// don't want per-frame auto-refresh).
+function _bakeMesh(scene, mesh, lm) {
 	var b = _ovgal_bake;
 
 	// Reuse this mesh's bake resources on room re-entry. Galleries are cached in an
@@ -1407,25 +1456,13 @@ function _bakeMesh(scene, mesh) {
 	if (res) {
 		mesh.material = res.live ? res.liveMat : res.view;
 		mesh.alwaysSelectAsActiveMesh = true;
-		b.baked.push({ mesh: mesh, buffers: res.buffers, aoBuffer: res.aoBuffer, orig: res.orig,
+		b.baked.push({ mesh: mesh, lm: res.lm, orig: res.orig,
 			view: res.view, hasAlbedo: res.hasAlbedo,
-			live: res.live, liveMat: res.liveMat, liveLM: res.liveLM });
+			live: res.live, liveMat: res.liveMat });
 		return;
 	}
 
-	var buffers = [_makeBakeBuf(mesh, "A"), _makeBakeBuf(mesh, "B")];
-
-	// One AO buffer per mesh (.r = ambient occlusion). Lower res than the lightmap —
-	// AO is low-frequency, and the main bake upsamples it via UV2 bilinear.
-	var aoBuffer = new BABYLON.RenderTargetTexture(
-		"bakeAORTT_" + mesh.name, BAKE_AO_BUF, scene,
-		false, true, BABYLON.Constants.TEXTURETYPE_HALF_FLOAT);
-	aoBuffer.wrapU = BABYLON.Texture.CLAMP_ADDRESSMODE;
-	aoBuffer.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
-	aoBuffer.clearColor = new BABYLON.Color4(0, 0, 0, 1);
-	aoBuffer.coordinatesIndex = 1;
-	aoBuffer.renderList = [mesh];
-	aoBuffer.setMaterialForRendering(mesh, b.aoMat);
+	var buffers = lm.buffers;
 
 	// The bake vertex shader ignores the camera, but the RTT still frustum-culls
 	// its render list against the active camera — keep the mesh always-active so
@@ -1443,11 +1480,12 @@ function _bakeMesh(scene, mesh) {
 	// Live material: keep the author's graph (per-mesh clone) and feed it the
 	// seam-filled lightmap instead of handing the mesh to the display shader.
 	if (_isLiveMaterial(orig)) {
-		var liveLM = _makeLiveLightmap(scene, mesh, buffers[0]);
-		var liveMat = _makeLiveMaterial(mesh, orig, liveLM);
+		// One seam-filled copy per lightmap, shared by its live meshes.
+		if (!lm.liveLM) lm.liveLM = _makeLiveLightmap(scene, lm.name, buffers[0]);
+		var liveMat = _makeLiveMaterial(mesh, orig, lm.liveLM);
 		mesh.material = liveMat;
-		var liveRes = { buffers: buffers, aoBuffer: aoBuffer, orig: orig, view: null, hasAlbedo: false,
-			live: true, liveMat: liveMat, liveLM: liveLM };
+		var liveRes = { lm: lm, orig: orig, view: null, hasAlbedo: false,
+			live: true, liveMat: liveMat };
 		mesh.metadata.ovgal_bake = liveRes;
 		b.baked.push(Object.assign({ mesh: mesh }, liveRes));
 		return;
@@ -1478,11 +1516,9 @@ function _bakeMesh(scene, mesh) {
 	// Remember this mesh's bake resources so a room re-entry reuses them (see the
 	// reuse guard at the top of this function) instead of leaking new ones.
 	if (!mesh.metadata) mesh.metadata = {};
-	mesh.metadata.ovgal_bake = { buffers: buffers, aoBuffer: aoBuffer, orig: orig, view: view,
-		hasAlbedo: !!albedo };
+	mesh.metadata.ovgal_bake = { lm: lm, orig: orig, view: view, hasAlbedo: !!albedo };
 
-	b.baked.push({ mesh: mesh, buffers: buffers, aoBuffer: aoBuffer, orig: orig, view: view,
-		hasAlbedo: !!albedo });
+	b.baked.push({ mesh: mesh, lm: lm, orig: orig, view: view, hasAlbedo: !!albedo });
 }
 
 // Bind the per-light-invariant uniforms shared by every mesh's bake. Returns
@@ -1561,26 +1597,26 @@ function _bindBakePass(k) {
 		new BABYLON.Vector4(b.shadowDarkness, b.shadowBias, k === 0 ? 1 : 0, ps.texel));
 }
 
-// Render pass k into one mesh's ping-pong buffers. Assumes _bindBakePass(k) already
-// bound the light uniforms. aoSampler + prevTex are the only mesh-dependent binds,
-// so they're (re)set here — cheap, and required when passes interleave across meshes.
-function _renderBakePassForMesh(it, k) {
+// Render pass k into one lightmap's ping-pong buffers. Assumes _bindBakePass(k) already
+// bound the light uniforms. aoSampler + prevTex are the only lightmap-dependent binds,
+// so they're (re)set here — cheap, and required when passes interleave across lightmaps.
+function _renderBakePassForLightmap(lm, k) {
 	var m = _ovgal_bake.material;
-	// This mesh's baked AO seeds the ambient on the first pass (k === 0).
-	m.setTexture("aoSampler", it.aoBuffer);
-	m.setTexture("prevTex", it.buffers[k % 2]);
-	it.buffers[(k + 1) % 2].render();
+	// This lightmap's baked AO seeds the ambient on the first pass (k === 0).
+	m.setTexture("aoSampler", lm.aoBuffer);
+	m.setTexture("prevTex", lm.buffers[k % 2]);
+	lm.buffers[(k + 1) % 2].render();
 }
 
 // Point a mesh's display view at whichever buffer holds the final accumulation
 // (ping-pong end depends on the pass count's parity). The buffer object is stable
 // across rebakes — only its contents change — so freezing still shows live re-bakes.
 function _commitBakeView(it) {
-	var keep = it.buffers[_ovgal_bake.passes.length % 2];
+	var keep = it.lm.buffers[_ovgal_bake.passes.length % 2];
 	if (it.live) {
 		// Re-run the seam fill from the fresh bake on the next frame.
-		it.liveLM.setTexture("lightSampler", keep);
-		it.liveLM.resetRefreshCounter();
+		it.lm.liveLM.setTexture("lightSampler", keep);
+		it.lm.liveLM.resetRefreshCounter();
 		return;
 	}
 	it.view.setTexture("lightSampler", keep);
@@ -1599,12 +1635,12 @@ function _commitBakeView(it) {
 // a slider re-bake reuses their contents and freeing them would bake flat ambient.
 function _freeBakeScratch() {
 	var b = _ovgal_bake;
-	if (!b || !b.baked || !b.baked.length) return;
+	if (!b || !b.lightmaps || !b.lightmaps.length) return;
 	var drop = 1 - (b.passes.length % 2);
-	b.baked.forEach(function (it) {
-		if (!it.buffers[drop]) return;
-		it.buffers[drop].dispose();
-		it.buffers[drop] = null;
+	b.lightmaps.forEach(function (lm) {
+		if (!lm.buffers[drop]) return;
+		lm.buffers[drop].dispose();
+		lm.buffers[drop] = null;
 	});
 	_disposeShadowPool();
 }
@@ -1616,10 +1652,10 @@ function _freeBakeScratch() {
 // buffers[0], which a restore leaves cleared exactly as a fresh allocation would.
 function _restoreBakeScratch() {
 	var b = _ovgal_bake;
-	if (!b || !b.baked) return;
-	b.baked.forEach(function (it) {
-		if (!it.buffers[0]) it.buffers[0] = _makeBakeBuf(it.mesh, "A");
-		if (!it.buffers[1]) it.buffers[1] = _makeBakeBuf(it.mesh, "B");
+	if (!b || !b.lightmaps) return;
+	b.lightmaps.forEach(function (lm) {
+		if (!lm.buffers[0]) lm.buffers[0] = _makeBakeBuf(lm, "A");
+		if (!lm.buffers[1]) lm.buffers[1] = _makeBakeBuf(lm, "B");
 	});
 }
 
@@ -1629,17 +1665,18 @@ function _restoreBakeScratch() {
 // consumed by every mesh before the next overwrites the shared depth target.
 function _runBake() {
 	if (!_runBakeSetup()) return;
-	var list = _ovgal_bake.baked;
+	var baked = _ovgal_bake.baked;
+	var list = _ovgal_bake.lightmaps;
 	var P = _ovgal_bake.passes.length;
 	// The display materials are frozen after each bake (static uniforms, zero
 	// per-frame rebind). Unfreeze to re-point their lightmap samplers; _commitBakeView
 	// refreezes each one below.
-	list.forEach(function (it) { if (it.view) it.view.unfreeze(); });
+	baked.forEach(function (it) { if (it.view) it.view.unfreeze(); });
 	for (var k = 0; k < P; k++) {
 		_bindBakePass(k);
-		for (var j = 0; j < list.length; j++) _renderBakePassForMesh(list[j], k);
+		for (var j = 0; j < list.length; j++) _renderBakePassForLightmap(list[j], k);
 	}
-	list.forEach(_commitBakeView);
+	baked.forEach(_commitBakeView);
 	_freeBakeScratch();
 }
 
@@ -1833,6 +1870,36 @@ function _bakeTimer(engine) {
 	};
 }
 
+// ?bakeprofile=1: per-lightmap texel density at the current fixed lightmap size.
+// px/m = size * sqrt(uvUsed / worldArea): the lightmap pixels that land on each
+// meter of surface, along one axis. Sorted densest-first.
+function _logLightmapDensity(lightmaps, size) {
+	var rows = lightmaps.map(function (lm) {
+		var area = 0, uvArea = 0;
+		lm.meshes.forEach(function (m) {
+			var pos = m.getVerticesData(BABYLON.VertexBuffer.PositionKind);
+			var uv = m.getVerticesData(BABYLON.VertexBuffer.UV2Kind);
+			var idx = m.getIndices();
+			var w = m.computeWorldMatrix(true);
+			var nV = pos.length / 3, wp = new Array(nV);
+			for (var v = 0; v < nV; v++)
+				wp[v] = BABYLON.Vector3.TransformCoordinates(BABYLON.Vector3.FromArray(pos, v * 3), w);
+			for (var t = 0; t < idx.length; t += 3) {
+				var a = idx[t], b = idx[t + 1], c = idx[t + 2];
+				area += BABYLON.Vector3.Cross(wp[b].subtract(wp[a]), wp[c].subtract(wp[a])).length() / 2;
+				uvArea += Math.abs((uv[b * 2] - uv[a * 2]) * (uv[c * 2 + 1] - uv[a * 2 + 1])
+					- (uv[c * 2] - uv[a * 2]) * (uv[b * 2 + 1] - uv[a * 2 + 1])) / 2;
+			}
+		});
+		var name = lm.meshes.length > 1 ? lm.name + " (" + lm.meshes.length + " primitives)" : lm.name;
+		return { name: name, area: area, used: uvArea, pxm: area > 0 ? size * Math.sqrt(uvArea / area) : 0 };
+	}).sort(function (p, q) { return q.pxm - p.pxm; });
+	console.log("Lightmap density @ " + size + "² (px/m · area m² · UV2 used %):\n" + rows.map(function (r) {
+		return "  " + r.name + ": " + Math.round(r.pxm) + " px/m · " + r.area.toFixed(1) + " m² · "
+			+ Math.round(r.used * 100) + "%";
+	}).join("\n"));
+}
+
 function setupLightmapBake(scene, onComplete, onProgress) {
 	var timer = _bakeTimer(scene.getEngine());
 	// Fired once the bake has committed (or on any early abort), so the caller can
@@ -1884,6 +1951,7 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 	// from the current scene, reusing each mesh's own stored resources (no realloc,
 	// no leak).
 	_ovgal_bake.baked = [];
+	_ovgal_bake.lightmaps = [];
 
 	_ensureBakeMaterial(scene);
 	_ensureDepthMaterial(scene);
@@ -1904,7 +1972,11 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 		return true;
 	});
 
-	meshes.forEach(function (m) { _bakeMesh(scene, m); });
+	_groupLightmapMeshes(meshes).forEach(function (group) {
+		var lm = _bakeLightmap(scene, group);
+		group.forEach(function (m) { _bakeMesh(scene, m, lm); });
+	});
+	if (BAKE_PROFILE) _logLightmapDensity(_ovgal_bake.lightmaps, _ovgal_bake.size);
 	timer.mark("setup");
 	var frameWait0 = performance.now();
 
@@ -1976,11 +2048,11 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 					// Interleave passes across meshes and pace by ELAPSED TIME, so the bar
 					// advances smoothly in both cases instead of freezing on one slow unit
 					// (the earlier per-mesh chunking stalled at ~99% on many-light rooms).
-					var list = _ovgal_bake.baked;
+					var list = _ovgal_bake.lightmaps;
 					var P = _ovgal_bake.passes.length;
 					var total = P * list.length;
 					var unit_ = 0;
-					list.forEach(function (it) { if (it.view) it.view.unfreeze(); });
+					_ovgal_bake.baked.forEach(function (it) { if (it.view) it.view.unfreeze(); });
 					// ?bakeprofile=1: GPU time of shadow-map renders vs per-mesh accumulation.
 					prof = BAKE_PROFILE ? _bakeProfiler(engine) : null;
 					var last_ = performance.now();
@@ -1989,8 +2061,8 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 						_bindBakePass(k);   // renders this pass's shadow map
 						if (prof) prof.end();
 						for (var j = 0; j < list.length; j++) {
-							if (prof) prof.begin(list[j].mesh.name);
-							_renderBakePassForMesh(list[j], k);
+							if (prof) prof.begin(list[j].name);
+							_renderBakePassForLightmap(list[j], k);
 							if (prof) prof.end();
 							unit_++;
 							// ~120 ms of work per visible step: smooth bar, ~15% overhead.
@@ -2005,14 +2077,15 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 						}
 					}
 					timer.mark("accumulate");
-					list.forEach(_commitBakeView);
+					_ovgal_bake.baked.forEach(_commitBakeView);
 					_freeBakeScratch();
 					timer.mark("commit");
 				} else {
 					_runBake();
 					timer.mark("accumulate+commit");
 				}
-				timer.report("(" + _ovgal_bake.baked.length + " mesh(es) @ " + _ovgal_bake.size
+				timer.report("(" + _ovgal_bake.lightmaps.length + " lightmap(s) for "
+					+ _ovgal_bake.baked.length + " mesh(es) @ " + _ovgal_bake.size
 					+ "², " + _ovgal_bake.passes.length + " pass(es))");
 
 				var g = _ovgal_bake.aoGrid;
