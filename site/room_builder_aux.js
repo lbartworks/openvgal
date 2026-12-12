@@ -516,7 +516,7 @@ var artwork_texture = function(url, material, scene, onLoaded, alpha){
 async function load_models(config_file, room_name, scene) {
 	var gallery = config_file[room_name];
 	var names = Object.keys(gallery).filter(key => gallery[key]["resource_type"] == "3dfile");
-	var library = (cdn_base ? cdn_base : openvgal_location) + '/models/';
+	var library = ((typeof cdn_base !== 'undefined' && cdn_base) ? cdn_base : openvgal_location) + '/models/';
 	await Promise.all(names.map(async function (name) {
 		var item = gallery[name];
 		var res = String(item["resource"] || '');
