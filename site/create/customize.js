@@ -956,6 +956,22 @@ export function mountCustomize(hostEl, opts) {
     }
     const relayoutRoom = window.relayoutRoom;
 
+    // A manifest built one-room-per-gallery stays that way on re-layout: each
+    // room re-packs into itself alone (shrinking if the new sizes need it),
+    // never into overflow rooms.
+    const oneRoom = !!(working.Technical && working.Technical.one_room_per_gallery);
+    // Shrink-to-fit scaled a room's entries; write the scaled sizes back so
+    // the viewer hangs what the packer placed.
+    function applyScale(entry, scale) {
+      if (!entry || !scale || scale === 1) return;
+      if (entry.width != null) entry.width = (parseFloat(entry.width) * scale).toFixed(2);
+      if (entry.height != null) entry.height = (parseFloat(entry.height) * scale).toFixed(2);
+      if (entry.resource_type === '3dfile') {
+        if (entry.depth != null) entry.depth = (parseFloat(entry.depth) * scale).toFixed(2);
+        entry.scale = String(parseFloat(((parseFloat(entry.scale) || 1) * scale).toFixed(4)));
+      }
+    }
+
     // Snapshot existing parent/child structure once.
     const allKeys = Object.keys(working).filter((k) =>
       k !== 'Technical' && k !== 'root' && working[k] && working[k].parent
@@ -984,7 +1000,7 @@ export function mountCustomize(hostEl, opts) {
 
       let result;
       try {
-        result = await relayoutRoom(roomEntries, styleConfig, null, { cdnBase });
+        result = await relayoutRoom(roomEntries, styleConfig, oneRoom ? { oneRoomPerGallery: true } : null, { cdnBase });
       } catch (e) {
         console.error('Relayout failed for room "' + roomName + '":', e);
         _setStatus('Relayout failed for "' + roomName + '": ' + e.message, 'error');
@@ -998,7 +1014,7 @@ export function mountCustomize(hostEl, opts) {
         room.template = r.glbName;
         r.items.forEach((it) => {
           const e = room[it.key];
-          if (e) { e.location = it.location; e.vector = it.vector; }
+          if (e) { e.location = it.location; e.vector = it.vector; applyScale(e, r.scale); }
         });
         updatedRooms++;
         if (r.glbName !== originalTemplate) {
@@ -1032,7 +1048,7 @@ export function mountCustomize(hostEl, opts) {
       room.template = firstR.glbName;
       firstR.items.forEach((it) => {
         const e = room[it.key];
-        if (e) { e.location = it.location; e.vector = it.vector; }
+        if (e) { e.location = it.location; e.vector = it.vector; applyScale(e, firstR.scale); }
       });
       keysMovingOut.forEach((k) => { delete room[k]; });
 
@@ -1054,6 +1070,7 @@ export function mountCustomize(hostEl, opts) {
           const cloned = Object.assign({}, snap.entry);
           cloned.location = it.location;
           cloned.vector = it.vector;
+          applyScale(cloned, r.scale);
           newRoom[it.key] = cloned;
         });
         // Doors prev ↔ new

@@ -173,8 +173,11 @@ function placeItems(occupancies, items, assignments, minSpacing, itemHeight) {
  * @param {Object} settings  – { minSpacing, itemHeight }
  * @param {string} cdnBase
  * @param {string} scriptBase – babylon.js script base for fallback probe
- * @returns {Promise<Array<{ shape, glbName, occupancies, positions, vectors, indices }>>}
- *   indices are positions back into the input `items` array.
+ * @returns {Promise<Array<{ shape, glbName, occupancies, positions, vectors, indices, scale }>>}
+ *   indices are positions back into the input `items` array; `scale` is 1 except
+ *   in one-room mode (settings.oneRoomPerGallery), where a batch that fits no
+ *   shape at natural size comes back as a single largest-shape room whose items
+ *   were uniformly scaled by `scale` to fit — callers must scale written sizes by it.
  */
 async function packIntoRooms(items, catalog, styleKey, settings, cdnBase, scriptBase) {
   const minSpacing = (settings && settings.minSpacing) || catalog.minSpacing || DEFAULTS.minSpacing;
@@ -196,6 +199,58 @@ async function packIntoRooms(items, catalog, styleKey, settings, cdnBase, script
   const usableOrder = order.filter(function(s) { return shapeOccs[s] && shapeOccs[s].length > 0; });
   if (usableOrder.length === 0) throw new Error('No usable occupancies for style ' + styleKey);
 
+  // One room per gallery (folder): never overflow into chained rooms. The
+  // smallest shape that fits at natural size wins; if none does, the largest
+  // shape takes everything at a uniform scale below 1 (aspect ratios and
+  // relative sizes preserved), found by binary search on tryFitItems. The
+  // caller writes sizes back multiplied by the returned `scale`, so what the
+  // viewer hangs matches the scaled widths packed here. Spacing alone can
+  // still make a batch un-fittable — that fails loudly instead of silently
+  // dropping artworks or spacing.
+  if (settings && settings.oneRoomPerGallery) {
+    const tagged = items.map(function(it, idx) { return Object.assign({}, it, { _origIdx: idx }); });
+    for (let s = 0; s < usableOrder.length; s++) {
+      const shape = usableOrder[s];
+      const fit = tryFitItems(shapeOccs[shape], tagged, minSpacing);
+      if (!fit) continue;
+      const { positions, vectors } = placeItems(shapeOccs[shape], tagged, fit.assignments, minSpacing, itemHeight);
+      return [{
+        shape: shape,
+        glbName: style.glbs[shape],
+        occupancies: shapeOccs[shape],
+        positions: positions,
+        vectors: vectors,
+        indices: tagged.map(function(r) { return r._origIdx; }),
+        scale: 1
+      }];
+    }
+    const largest = usableOrder[usableOrder.length - 1];
+    const occs = shapeOccs[largest];
+    const scaled = function(s) {
+      return tagged.map(function(it) { return Object.assign({}, it, { widthM: it.widthM * s }); });
+    };
+    if (!tryFitItems(occs, scaled(0), minSpacing)) {
+      throw new Error('These artworks cannot fit in one room alone: even at zero size the spacing between them needs more wall than the largest room ("' + largest + '") has. Split the folder into smaller ones, or turn off "One room per gallery".');
+    }
+    let lo = 0, hi = 1;
+    for (let iter = 0; iter < 50; iter++) {
+      const mid = (lo + hi) / 2;
+      if (tryFitItems(occs, scaled(mid), minSpacing)) lo = mid; else hi = mid;
+    }
+    const fitItems = scaled(lo);
+    const fit = tryFitItems(occs, fitItems, minSpacing);
+    const { positions, vectors } = placeItems(occs, fitItems, fit.assignments, minSpacing, itemHeight);
+    return [{
+      shape: largest,
+      glbName: style.glbs[largest],
+      occupancies: occs,
+      positions: positions,
+      vectors: vectors,
+      indices: tagged.map(function(r) { return r._origIdx; }),
+      scale: lo
+    }];
+  }
+
   const rooms = [];
   // Tag with original indices so we can report them back even after slicing.
   let remaining = items.map(function(it, idx) { return Object.assign({}, it, { _origIdx: idx }); });
@@ -214,7 +269,8 @@ async function packIntoRooms(items, catalog, styleKey, settings, cdnBase, script
           occupancies: occs,
           positions: positions,
           vectors: vectors,
-          indices: remaining.map(function(r) { return r._origIdx; })
+          indices: remaining.map(function(r) { return r._origIdx; }),
+          scale: 1
         });
         remaining = [];
         placed = true;
@@ -240,7 +296,8 @@ async function packIntoRooms(items, catalog, styleKey, settings, cdnBase, script
       occupancies: occs,
       positions: positions,
       vectors: vectors,
-      indices: prefix.map(function(r) { return r._origIdx; })
+      indices: prefix.map(function(r) { return r._origIdx; }),
+      scale: 1
     });
     remaining = remaining.slice(cut);
   }
@@ -734,7 +791,10 @@ async function buildGalleryJSON(galleries, onProgress, styleConfig, options) {
     }
     if (items.length === 0) continue;
 
-    const rooms = await packIntoRooms(items, catalog, styleKey, null, cdnBase, scriptBase);
+    const packSettings = Object.assign({}, settings, {
+      oneRoomPerGallery: settings.one_room_per_gallery === true
+    });
+    const rooms = await packIntoRooms(items, catalog, styleKey, packSettings, cdnBase, scriptBase);
     const folderBaseNames = new Set(items.map(function(it) { return it.name.replace(/\.[^/.]+$/, ''); }));
 
     let lastParent = nextHubParent();
@@ -758,15 +818,18 @@ async function buildGalleryJSON(galleries, onProgress, styleConfig, options) {
         const vec = room.vectors[k];
         const title = key;
         key = freeKey(building[galleryName], key);
+        // One-room shrink-to-fit: the manifest must carry the scaled sizes the
+        // packer actually placed, or the viewer would hang them at natural size.
+        const scale = room.scale || 1;
         if (item.model) {
           // width/depth: footprint in cm (same unit as images), what a relayout re-packs by.
           building[galleryName][key] = {
             resource: resourcePath,
             resource_type: '3dfile',
-            width: (item.widthM / SCENE_M_PER_CM).toFixed(2),
-            depth: (item.depthM / SCENE_M_PER_CM).toFixed(2),
-            scale: '1',
-            location: modelLocation(pos, vec, item.depthM),
+            width: (item.widthM * scale / SCENE_M_PER_CM).toFixed(2),
+            depth: (item.depthM * scale / SCENE_M_PER_CM).toFixed(2),
+            scale: scale === 1 ? '1' : String(parseFloat(scale.toFixed(4))),
+            location: modelLocation(pos, vec, item.depthM * scale),
             vector: '[' + vec[0].toFixed(1) + ',' + vec[1].toFixed(1) + ']',
             metadata: title
           };
@@ -775,8 +838,8 @@ async function buildGalleryJSON(galleries, onProgress, styleConfig, options) {
         building[galleryName][key] = {
           resource: resourcePath,
           resource_type: 'image',
-          width: item.cmWidth.toFixed(2),
-          height: item.cmHeight.toFixed(2),
+          width: (item.cmWidth * scale).toFixed(2),
+          height: (item.cmHeight * scale).toFixed(2),
           location: '[' + pos[0].toFixed(3) + ',' + pos[1].toFixed(3) + ',' + pos[2].toFixed(3) + ']',
           vector: '[' + vec[0].toFixed(1) + ',' + vec[1].toFixed(1) + ']',
           metadata: item.metadata !== undefined ? item.metadata : title
@@ -811,6 +874,9 @@ async function buildGalleryJSON(galleries, onProgress, styleConfig, options) {
   // when more than one folder has images, and a stored `true` would then contradict
   // the structure on re-import.
   building['Technical'].skip_hub = skipHub;
+  // Same record-of-what-was-built rule: the packer applies it per folder, so
+  // the requested value is the built value whenever it is on.
+  building['Technical'].one_room_per_gallery = settings.one_room_per_gallery === true;
 
   if (onProgress) onProgress(totalImages, totalImages, 'Done!');
   return building;
@@ -836,7 +902,7 @@ function _resolveStyleKey(catalog, styleConfig) {
  * Re-fit the items in an existing room. Returns one or more room descriptors.
  *   roomEntries: array of { key, entry } pairs (entry has cm width/height + metadata)
  *   styleConfig: the style entry from catalog.styles[*]
- * Returns: [{ shape, glbName, items: [{ key, entry, location, vector }] }, ...]
+ * Returns: [{ shape, glbName, scale, items: [{ key, entry, location, vector }] }, ...]
  */
 async function relayoutRoom(roomEntries, styleConfig, settings, options) {
   options = options || {};
@@ -859,6 +925,9 @@ async function relayoutRoom(roomEntries, styleConfig, settings, options) {
     return {
       shape: room.shape,
       glbName: room.glbName,
+      // One-room shrink-to-fit scaled every item in this room by this factor;
+      // the caller writes entry sizes back multiplied by it.
+      scale: room.scale || 1,
       items: room.indices.map(function(origIdx, k) {
         const it = items[origIdx];
         const pos = room.positions[k];
@@ -868,7 +937,7 @@ async function relayoutRoom(roomEntries, styleConfig, settings, options) {
           key: it.key,
           entry: it.entry,
           location: isModel
-            ? modelLocation(pos, vec, parseFloat(it.entry.depth || 0) * SCENE_M_PER_CM)
+            ? modelLocation(pos, vec, parseFloat(it.entry.depth || 0) * SCENE_M_PER_CM * (room.scale || 1))
             : '[' + pos[0].toFixed(3) + ',' + pos[1].toFixed(3) + ',' + pos[2].toFixed(3) + ']',
           vector: '[' + vec[0].toFixed(1) + ',' + vec[1].toFixed(1) + ']'
         };
