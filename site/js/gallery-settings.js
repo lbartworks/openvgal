@@ -33,6 +33,7 @@ var GallerySettings = (function() {
       '  display: flex;',
       '  align-items: center;',
       '  justify-content: space-between;',
+      '  gap: 1rem;',
       '  padding: 0.5rem 0;',
       '}',
       '.gs-toggle-label {',
@@ -198,8 +199,8 @@ var GallerySettings = (function() {
       'Skip the entrance hall',
       'Open straight into the gallery. Single folder only, and the brand sign in the hall goes with it'));
     section.appendChild(_toggleRow('gs-one-room', 'one_room_per_gallery',
-      'One room per gallery',
-      'Each folder hangs in a single room — no overflow rooms. Artworks shrink to fit the largest room when they would not otherwise fit'));
+      'Shrink to fit in 1 room',
+      'Each folder hangs in a single room, artworks scaled down if needed'));
     section.appendChild(_musicRow());
     containerEl.appendChild(section);
     _mounted = true;

@@ -204,9 +204,8 @@ async function packIntoRooms(items, catalog, styleKey, settings, cdnBase, script
   // shape takes everything at a uniform scale below 1 (aspect ratios and
   // relative sizes preserved), found by binary search on tryFitItems. The
   // caller writes sizes back multiplied by the returned `scale`, so what the
-  // viewer hangs matches the scaled widths packed here. Spacing alone can
-  // still make a batch un-fittable — that fails loudly instead of silently
-  // dropping artworks or spacing.
+  // viewer hangs matches the scaled widths packed here. When the spacing alone
+  // overflows the largest room, spacing shrinks by the same factor as the art.
   if (settings && settings.oneRoomPerGallery) {
     const tagged = items.map(function(it, idx) { return Object.assign({}, it, { _origIdx: idx }); });
     for (let s = 0; s < usableOrder.length; s++) {
@@ -229,17 +228,16 @@ async function packIntoRooms(items, catalog, styleKey, settings, cdnBase, script
     const scaled = function(s) {
       return tagged.map(function(it) { return Object.assign({}, it, { widthM: it.widthM * s }); });
     };
-    if (!tryFitItems(occs, scaled(0), minSpacing)) {
-      throw new Error('These artworks cannot fit in one room alone: even at zero size the spacing between them needs more wall than the largest room ("' + largest + '") has. Split the folder into smaller ones, or turn off "One room per gallery".');
-    }
+    const shrinkSpacing = !tryFitItems(occs, scaled(0), minSpacing);
+    const spacingAt = function(s) { return shrinkSpacing ? minSpacing * s : minSpacing; };
     let lo = 0, hi = 1;
     for (let iter = 0; iter < 50; iter++) {
       const mid = (lo + hi) / 2;
-      if (tryFitItems(occs, scaled(mid), minSpacing)) lo = mid; else hi = mid;
+      if (tryFitItems(occs, scaled(mid), spacingAt(mid))) lo = mid; else hi = mid;
     }
     const fitItems = scaled(lo);
-    const fit = tryFitItems(occs, fitItems, minSpacing);
-    const { positions, vectors } = placeItems(occs, fitItems, fit.assignments, minSpacing, itemHeight);
+    const fit = tryFitItems(occs, fitItems, spacingAt(lo));
+    const { positions, vectors } = placeItems(occs, fitItems, fit.assignments, spacingAt(lo), itemHeight);
     return [{
       shape: largest,
       glbName: style.glbs[largest],
@@ -874,9 +872,8 @@ async function buildGalleryJSON(galleries, onProgress, styleConfig, options) {
   // when more than one folder has images, and a stored `true` would then contradict
   // the structure on re-import.
   building['Technical'].skip_hub = skipHub;
-  // Same record-of-what-was-built rule: the packer applies it per folder, so
-  // the requested value is the built value whenever it is on.
-  building['Technical'].one_room_per_gallery = settings.one_room_per_gallery === true;
+  // A packing choice for this build only, not a property of the gallery.
+  delete building['Technical'].one_room_per_gallery;
 
   if (onProgress) onProgress(totalImages, totalImages, 'Done!');
   return building;
@@ -902,7 +899,7 @@ function _resolveStyleKey(catalog, styleConfig) {
  * Re-fit the items in an existing room. Returns one or more room descriptors.
  *   roomEntries: array of { key, entry } pairs (entry has cm width/height + metadata)
  *   styleConfig: the style entry from catalog.styles[*]
- * Returns: [{ shape, glbName, scale, items: [{ key, entry, location, vector }] }, ...]
+ * Returns: [{ shape, glbName, items: [{ key, entry, location, vector }] }, ...]
  */
 async function relayoutRoom(roomEntries, styleConfig, settings, options) {
   options = options || {};
@@ -925,9 +922,6 @@ async function relayoutRoom(roomEntries, styleConfig, settings, options) {
     return {
       shape: room.shape,
       glbName: room.glbName,
-      // One-room shrink-to-fit scaled every item in this room by this factor;
-      // the caller writes entry sizes back multiplied by it.
-      scale: room.scale || 1,
       items: room.indices.map(function(origIdx, k) {
         const it = items[origIdx];
         const pos = room.positions[k];
@@ -937,7 +931,7 @@ async function relayoutRoom(roomEntries, styleConfig, settings, options) {
           key: it.key,
           entry: it.entry,
           location: isModel
-            ? modelLocation(pos, vec, parseFloat(it.entry.depth || 0) * SCENE_M_PER_CM * (room.scale || 1))
+            ? modelLocation(pos, vec, parseFloat(it.entry.depth || 0) * SCENE_M_PER_CM)
             : '[' + pos[0].toFixed(3) + ',' + pos[1].toFixed(3) + ',' + pos[2].toFixed(3) + ']',
           vector: '[' + vec[0].toFixed(1) + ',' + vec[1].toFixed(1) + ']'
         };

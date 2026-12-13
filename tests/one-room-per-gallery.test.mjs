@@ -1,5 +1,5 @@
 // Tests for the "One room per gallery" generator setting
-// (settings.oneRoomPerGallery / Technical.one_room_per_gallery).
+// (settings.oneRoomPerGallery; GUI only, not stored in the manifest).
 // Run: node --test tests/one-room-per-gallery.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -49,14 +49,16 @@ test('one room: oversized batch shrinks uniformly into the largest shape', async
   assert.ok(rooms[0].positions.every((p) => p && p.every(Number.isFinite)));
 });
 
-test('one room: batch that spacing alone cannot fit fails loudly', async () => {
-  // minSpacing 10 on 20 m walls: at most 3 per wall, 6 in the room — 10 items
-  // cannot fit at any scale.
-  await assert.rejects(
-    gen.packIntoRooms(itemsOf(Array(10).fill(0.01)), catalog, 'classic',
-      { oneRoomPerGallery: true, minSpacing: 10 }, '', '../'),
-    /cannot fit in one room/
-  );
+test('one room: when spacing alone overflows, spacing shrinks with the art', async () => {
+  // minSpacing 10 on 20 m walls: at most 3 per wall, 6 in the room at full
+  // spacing — 10 items only fit once spacing shrinks too.
+  const rooms = await gen.packIntoRooms(itemsOf(Array(10).fill(0.01)), catalog, 'classic',
+    { oneRoomPerGallery: true, minSpacing: 10 }, '', '../');
+  assert.equal(rooms.length, 1);
+  assert.equal(rooms[0].shape, 'big');
+  assert.ok(rooms[0].scale > 0 && rooms[0].scale < 1, 'scale = ' + rooms[0].scale);
+  assert.equal(rooms[0].positions.length, 10);
+  assert.ok(rooms[0].positions.every((p) => p && p.every(Number.isFinite)));
 });
 
 // --- buildGalleryJSON integration: scaled sizes reach the manifest ---
@@ -108,7 +110,7 @@ test('build: one folder + one-room → root, one door, one room with all photos'
     assert.ok(parseFloat(img.width) < 120 && parseFloat(img.width) > 0, 'width ' + img.width);
     assert.equal(img.width, img.height);
   }
-  assert.equal(building.Technical.one_room_per_gallery, true);
+  assert.equal('one_room_per_gallery' in building.Technical, false);
 });
 
 test('build: same folder without the setting overflows into chained rooms', async () => {
@@ -119,19 +121,6 @@ test('build: same folder without the setting overflows into chained rooms', asyn
   );
   const roomNames = Object.keys(building).filter((k) => k !== 'root' && k !== 'Technical');
   assert.ok(roomNames.length > 1, 'expected chained overflow rooms, got ' + roomNames);
-  assert.equal(building.Technical.one_room_per_gallery, false);
   const first = Object.values(building.RoomA).find((e) => e && e.resource_type === 'image');
   assert.equal(first.width, '120.00'); // natural size, as before
-});
-
-test('relayoutRoom preserves one-room mode and reports the scale', async () => {
-  const entries = twentySquares().map((f, i) => ({
-    key: 'img' + i,
-    entry: { resource: '/RoomA/' + f.name, resource_type: 'image', width: '120', height: '120' }
-  }));
-  const result = await gen.relayoutRoom(entries, catalog.styles.classic, { oneRoomPerGallery: true }, {});
-  assert.equal(result.length, 1);
-  assert.ok(result[0].scale < 1, 'scale = ' + result[0].scale);
-  assert.equal(result[0].items.length, 20);
-  assert.ok(result[0].items.every((it) => typeof it.location === 'string'));
 });
