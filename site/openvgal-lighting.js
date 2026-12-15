@@ -26,7 +26,9 @@ var BAKE_DEFAULTS = {
 	aoStrength: 0.36,    // 0 = no AO, 1 = full AO darkening of the ambient
 	aoRadius: 1.3,       // meters — only blockers within this reach darken
 	aoBias: 0.08,        // normal offset (meters) lifting the march off the surface
-	size: 1024           // lightmap atlas resolution per mesh
+	texelDensity: 32,    // target lightmap px per meter of surface (sizes each lightmap)
+	minSize: 64,         // smallest lightmap (power of two)
+	size: 1024           // largest lightmap (power of two)
 };
 
 /**
@@ -793,17 +795,16 @@ function _ensureLmDilateShader() {
 
 // Seam-filled copy of one lightmap, for its live meshes. Renders once; _commitBakeView points it
 // at the final bake buffer and re-arms it after every bake.
-function _makeLiveLightmap(scene, name, source) {
-	var b = _ovgal_bake;
+function _makeLiveLightmap(scene, name, size, source) {
 	_ensureLmDilateShader();
-	var t = new BABYLON.ProceduralTexture("liveLM_" + name, b.size, "ovgalLmDilate", scene,
+	var t = new BABYLON.ProceduralTexture("liveLM_" + name, size, "ovgalLmDilate", scene,
 		null, false, false, BABYLON.Constants.TEXTURETYPE_HALF_FLOAT);
 	t.refreshRate = 0;
 	t.wrapU = BABYLON.Texture.CLAMP_ADDRESSMODE;
 	t.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
 	t.updateSamplingMode(scene.getEngine().getCaps().textureHalfFloatLinearFiltering
 		? BABYLON.Texture.BILINEAR_SAMPLINGMODE : BABYLON.Texture.NEAREST_SAMPLINGMODE);
-	t.setVector2("lmTexel", new BABYLON.Vector2(1.0 / b.size, 1.0 / b.size));
+	t.setVector2("lmTexel", new BABYLON.Vector2(1.0 / size, 1.0 / size));
 	t.setTexture("lightSampler", source);
 	return t;
 }
@@ -1371,7 +1372,7 @@ function _runAO() {
 function _makeBakeBuf(lm, tag) {
 	var b = _ovgal_bake;
 	var rtt = new BABYLON.RenderTargetTexture(
-		"bakeRTT_" + lm.name + "_" + tag, b.size, b.scene,
+		"bakeRTT_" + lm.name + "_" + tag, lm.size, b.scene,
 		false,                                      // generateMipMaps
 		true,                                       // doNotChangeAspectRatio
 		BABYLON.Constants.TEXTURETYPE_HALF_FLOAT);  // float accumulation target
@@ -1405,6 +1406,39 @@ function _groupLightmapMeshes(meshes) {
 	return groups;
 }
 
+// World surface area (m²) and UV2 area (fraction of the 0..1 square) of a mesh group.
+function _lightmapArea(meshes) {
+	var area = 0, uvArea = 0;
+	meshes.forEach(function (m) {
+		var pos = m.getVerticesData(BABYLON.VertexBuffer.PositionKind);
+		var uv = m.getVerticesData(BABYLON.VertexBuffer.UV2Kind);
+		var idx = m.getIndices();
+		if (!pos || !uv || !idx) return;
+		var w = m.computeWorldMatrix(true);
+		var nV = pos.length / 3, wp = new Array(nV);
+		for (var v = 0; v < nV; v++)
+			wp[v] = BABYLON.Vector3.TransformCoordinates(BABYLON.Vector3.FromArray(pos, v * 3), w);
+		for (var t = 0; t < idx.length; t += 3) {
+			var a = idx[t], b = idx[t + 1], c = idx[t + 2];
+			area += BABYLON.Vector3.Cross(wp[b].subtract(wp[a]), wp[c].subtract(wp[a])).length() / 2;
+			uvArea += Math.abs((uv[b * 2] - uv[a * 2]) * (uv[c * 2 + 1] - uv[a * 2 + 1])
+				- (uv[c * 2] - uv[a * 2]) * (uv[b * 2 + 1] - uv[a * 2 + 1])) / 2;
+		}
+	});
+	return { area: area, uvArea: uvArea };
+}
+
+// Smallest power of two that gives texelDensity px/m across the group's UV2 layout,
+// clamped to [minSize, size]. px/m = size * sqrt(uvArea / area).
+function _lightmapSize(area, uvArea) {
+	var b = _ovgal_bake;
+	if (!(area > 0 && uvArea > 0)) return b.minSize;
+	var want = b.texelDensity * Math.sqrt(area / uvArea);
+	var s = b.minSize;
+	while (s < want && s < b.size) s *= 2;
+	return s;
+}
+
 // One lightmap (two ping-pong buffers + AO buffer) shared by a group of meshes.
 // Reused on a re-bake when every mesh still points at the same lightmap.
 function _bakeLightmap(scene, meshes) {
@@ -1419,12 +1453,16 @@ function _bakeLightmap(scene, meshes) {
 	}
 
 	var lm = { name: meshes[0].name.replace(/_primitive\d+$/, ""), meshes: meshes, liveLM: null };
+	var a = _lightmapArea(meshes);
+	lm.area = a.area;
+	lm.uvArea = a.uvArea;
+	lm.size = _lightmapSize(a.area, a.uvArea);
 	lm.buffers = [_makeBakeBuf(lm, "A"), _makeBakeBuf(lm, "B")];
 
 	// AO buffer (.r = ambient occlusion). Lower res than the lightmap — AO is
 	// low-frequency, and the main bake upsamples it via UV2 bilinear.
 	var aoBuffer = new BABYLON.RenderTargetTexture(
-		"bakeAORTT_" + lm.name, BAKE_AO_BUF, scene,
+		"bakeAORTT_" + lm.name, Math.min(BAKE_AO_BUF, lm.size), scene,
 		false, true, BABYLON.Constants.TEXTURETYPE_HALF_FLOAT);
 	aoBuffer.wrapU = BABYLON.Texture.CLAMP_ADDRESSMODE;
 	aoBuffer.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
@@ -1481,7 +1519,7 @@ function _bakeMesh(scene, mesh, lm) {
 	// seam-filled lightmap instead of handing the mesh to the display shader.
 	if (_isLiveMaterial(orig)) {
 		// One seam-filled copy per lightmap, shared by its live meshes.
-		if (!lm.liveLM) lm.liveLM = _makeLiveLightmap(scene, lm.name, buffers[0]);
+		if (!lm.liveLM) lm.liveLM = _makeLiveLightmap(scene, lm.name, lm.size, buffers[0]);
 		var liveMat = _makeLiveMaterial(mesh, orig, lm.liveLM);
 		mesh.material = liveMat;
 		var liveRes = { lm: lm, orig: orig, view: null, hasAlbedo: false,
@@ -1508,7 +1546,7 @@ function _bakeMesh(scene, mesh, lm) {
 		: new BABYLON.Vector4(1, 1, 0, 0));
 	view.setTexture("albedoSampler", albedo || buffers[0]);  // dummy bind if no albedo
 	view.setTexture("lightSampler", buffers[0]);
-	view.setVector2("lmTexel", new BABYLON.Vector2(1.0 / b.size, 1.0 / b.size));
+	view.setVector2("lmTexel", new BABYLON.Vector2(1.0 / lm.size, 1.0 / lm.size));
 	view.backFaceCulling = (orig && typeof orig.backFaceCulling === "boolean")
 		? orig.backFaceCulling : true;
 	mesh.material = view;
@@ -1870,34 +1908,34 @@ function _bakeTimer(engine) {
 	};
 }
 
-// ?bakeprofile=1: per-lightmap texel density at the current fixed lightmap size.
+// ?bakeprofile=1: per-lightmap size and the texel density it achieves.
 // px/m = size * sqrt(uvUsed / worldArea): the lightmap pixels that land on each
 // meter of surface, along one axis. Sorted densest-first.
-function _logLightmapDensity(lightmaps, size) {
+function _logLightmapDensity(lightmaps) {
+	var b = _ovgal_bake, texels = 0;
 	var rows = lightmaps.map(function (lm) {
-		var area = 0, uvArea = 0;
-		lm.meshes.forEach(function (m) {
-			var pos = m.getVerticesData(BABYLON.VertexBuffer.PositionKind);
-			var uv = m.getVerticesData(BABYLON.VertexBuffer.UV2Kind);
-			var idx = m.getIndices();
-			var w = m.computeWorldMatrix(true);
-			var nV = pos.length / 3, wp = new Array(nV);
-			for (var v = 0; v < nV; v++)
-				wp[v] = BABYLON.Vector3.TransformCoordinates(BABYLON.Vector3.FromArray(pos, v * 3), w);
-			for (var t = 0; t < idx.length; t += 3) {
-				var a = idx[t], b = idx[t + 1], c = idx[t + 2];
-				area += BABYLON.Vector3.Cross(wp[b].subtract(wp[a]), wp[c].subtract(wp[a])).length() / 2;
-				uvArea += Math.abs((uv[b * 2] - uv[a * 2]) * (uv[c * 2 + 1] - uv[a * 2 + 1])
-					- (uv[c * 2] - uv[a * 2]) * (uv[b * 2 + 1] - uv[a * 2 + 1])) / 2;
-			}
-		});
+		texels += lm.size * lm.size;
 		var name = lm.meshes.length > 1 ? lm.name + " (" + lm.meshes.length + " primitives)" : lm.name;
-		return { name: name, area: area, used: uvArea, pxm: area > 0 ? size * Math.sqrt(uvArea / area) : 0 };
+		return { name: name, size: lm.size, area: lm.area, used: lm.uvArea,
+			pxm: lm.area > 0 ? lm.size * Math.sqrt(lm.uvArea / lm.area) : 0 };
 	}).sort(function (p, q) { return q.pxm - p.pxm; });
-	console.log("Lightmap density @ " + size + "² (px/m · area m² · UV2 used %):\n" + rows.map(function (r) {
-		return "  " + r.name + ": " + Math.round(r.pxm) + " px/m · " + r.area.toFixed(1) + " m² · "
-			+ Math.round(r.used * 100) + "%";
-	}).join("\n"));
+	// Resident after the bake: surviving ping-pong half + live dilated copy, RGBA half-float.
+	var mb = texels * 8 * 2 / 1048576;
+	console.log("Lightmap density, target " + b.texelDensity + " px/m, " + b.minSize + "–" + b.size
+		+ " (size · px/m · area m² · UV2 used %):\n" + rows.map(function (r) {
+		return "  " + r.name + ": " + r.size + "² · " + Math.round(r.pxm) + " px/m · "
+			+ r.area.toFixed(1) + " m² · " + Math.round(r.used * 100) + "%";
+	}).join("\n") + "\n  total " + lightmaps.length + " lightmaps, " + mb.toFixed(1)
+		+ " MB resident (vs " + (lightmaps.length * b.size * b.size * 16 / 1048576).toFixed(1)
+		+ " MB at fixed " + b.size + "²)");
+}
+
+// "64–1024²" spread of lightmap sizes, for the bake summary log.
+function _lightmapSizeRange(lightmaps) {
+	var sizes = lightmaps.map(function (lm) { return lm.size; });
+	if (!sizes.length) return "0²";
+	var lo = Math.min.apply(null, sizes), hi = Math.max.apply(null, sizes);
+	return (lo === hi ? hi : lo + "–" + hi) + "²";
 }
 
 function setupLightmapBake(scene, onComplete, onProgress) {
@@ -1976,7 +2014,7 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 		var lm = _bakeLightmap(scene, group);
 		group.forEach(function (m) { _bakeMesh(scene, m, lm); });
 	});
-	if (BAKE_PROFILE) _logLightmapDensity(_ovgal_bake.lightmaps, _ovgal_bake.size);
+	if (BAKE_PROFILE) _logLightmapDensity(_ovgal_bake.lightmaps);
 	timer.mark("setup");
 	var frameWait0 = performance.now();
 
@@ -2085,8 +2123,8 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 					timer.mark("accumulate+commit");
 				}
 				timer.report("(" + _ovgal_bake.lightmaps.length + " lightmap(s) for "
-					+ _ovgal_bake.baked.length + " mesh(es) @ " + _ovgal_bake.size
-					+ "², " + _ovgal_bake.passes.length + " pass(es))");
+					+ _ovgal_bake.baked.length + " mesh(es) @ " + _lightmapSizeRange(_ovgal_bake.lightmaps)
+					+ ", " + _ovgal_bake.passes.length + " pass(es))");
 
 				var g = _ovgal_bake.aoGrid;
 				console.log("Lightmap bake: committed " + _ovgal_bake.passes.length
