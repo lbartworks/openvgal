@@ -132,6 +132,8 @@ function resetLightmapBakeCache() {
 			b.mirrors[k].dispose();
 		}
 		if (b.glowBoost) b.glowBoost.dispose();
+		_giDispose();
+		if (b.giMat) b.giMat.dispose();
 	}
 	_ovgal_bake = null;
 	window._bake = null;
@@ -446,6 +448,21 @@ var BAKE_AO_GRID = 96;    // voxels along the room's longest axis (cubic voxels)
 var BAKE_AO_BUF = 256;    // per-mesh AO buffer resolution (AO is low-frequency)
 var BAKE_AO_DIRS = 24;    // hemisphere sample rays (sphere dirs, back hemisphere culled)
 var BAKE_AO_STEPS = 24;   // max march steps per ray (capped by radius)
+// Indirect light (?gi=N, N bounces, max 3): a sparse probe grid. Each probe captures
+// the baked room in a small cube map, projected to L1 spherical harmonics; texels
+// then gather the 8 surrounding probes, voxel-tested for visibility.
+var GI_MODE = (function () {
+	var m = /[?&]gi=(\d)\b/.exec(location.search);
+	return m ? Math.min(3, +m[1]) : 0;
+})();
+var GI_DEBUG = /[?&]gidebug=1\b/.test(location.search);   // show the indirect term alone
+var GI_SPACING = 1.25;        // probe lattice spacing (m); grown x1.15 until under the cap
+var GI_SPACING_TOUCH = 1.75;
+var GI_MAX_PROBES = 768;      // active probes (adjacent to geometry)
+var GI_MAX_PROBES_TOUCH = 384;
+var GI_CUBE = 16;             // capture cube face size (px)
+var GI_ATLAS_COLS = 64;       // probes per row in the position / SH atlases
+var GI_STRENGTH = 1.0;        // multiplier on the gathered bounce
 var BAKE_AO_SS = 6;       // supersample: re-march the ray set rotated by N stratified angles, averaged
 var _bakeAoDirsCache = null;
 
@@ -1366,6 +1383,8 @@ function _buildAOGrid(scene) {
 	tex.wrapU = BABYLON.Texture.CLAMP_ADDRESSMODE;
 	tex.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
 	b.aoGridTex = tex;
+	b.aoGridData = GI_MODE ? data : null;   // CPU copy for GI probe placement
+	_giDispose();                            // probes follow the grid
 	b.aoGrid = {
 		min: min, vs: vs, Nx: Nx, Ny: Ny, Nz: Nz,
 		tilesX: tilesX, tilesY: tilesY, texW: texW, texH: texH
@@ -1492,7 +1511,7 @@ function _bakeLightmap(scene, meshes) {
 	// low-frequency, and the main bake upsamples it via UV2 bilinear.
 	var aoBuffer = new BABYLON.RenderTargetTexture(
 		"bakeAORTT_" + lm.name, Math.min(BAKE_AO_BUF, lm.size), scene,
-		false, true, BABYLON.Constants.TEXTURETYPE_HALF_FLOAT);
+		false, true, BABYLON.Constants.TEXTURETYPE_UNSIGNED_BYTE);  // ao in [0,1]: 8 bits is plenty
 	aoBuffer.wrapU = BABYLON.Texture.CLAMP_ADDRESSMODE;
 	aoBuffer.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
 	aoBuffer.clearColor = new BABYLON.Color4(0, 0, 0, 1);
@@ -1602,6 +1621,7 @@ function _runBakeSetup() {
 	var m = b.material;
 	if (b.count === 0) return false;
 	_restoreBakeScratch();
+	b.giParity = 0;
 
 	// Shared (per-light-invariant) uniforms. bakeGlobals.z (intensity) is re-set
 	// per light inside the loop so an authored _I<value> suffix can override it.
@@ -1682,8 +1702,15 @@ function _renderBakePassForLightmap(lm, k) {
 // Point a mesh's display view at whichever buffer holds the final accumulation
 // (ping-pong end depends on the pass count's parity). The buffer object is stable
 // across rebakes — only its contents change — so freezing still shows live re-bakes.
+// Index of the buffer holding the final result: the accumulation's last write,
+// flipped once more when the GI pass wrote its output into the other half.
+function _bakeFinalIdx() {
+	var b = _ovgal_bake;
+	return (b.passes.length + (b.giParity || 0)) % 2;
+}
+
 function _commitBakeView(it) {
-	var keep = it.lm.buffers[_ovgal_bake.passes.length % 2];
+	var keep = it.lm.buffers[_bakeFinalIdx()];
 	if (it.live) {
 		// Re-run the seam fill from the fresh bake on the next frame.
 		it.lm.liveLM.setTexture("lightSampler", keep);
@@ -1707,7 +1734,7 @@ function _commitBakeView(it) {
 function _freeBakeScratch() {
 	var b = _ovgal_bake;
 	if (!b || !b.lightmaps || !b.lightmaps.length) return;
-	var drop = 1 - (b.passes.length % 2);
+	var drop = 1 - _bakeFinalIdx();
 	b.lightmaps.forEach(function (lm) {
 		if (!lm.buffers[drop]) return;
 		lm.buffers[drop].dispose();
@@ -1747,8 +1774,478 @@ function _runBake() {
 		_bindBakePass(k);
 		for (var j = 0; j < list.length; j++) _renderBakePassForLightmap(list[j], k);
 	}
+	if (_giReady()) {
+		_giBegin();
+		for (var bounce = 0; bounce < GI_MODE; bounce++) {
+			_giPointViews(bounce);
+			for (var n = 0; n < _ovgal_bake.gi.valid.length; n++) _giCaptureProbe(n);
+			_giApply();
+		}
+		_giEnd();
+	}
 	baked.forEach(_commitBakeView);
 	_freeBakeScratch();
+}
+
+// ---------------------------------------------------------------------------
+// Indirect light (?gi=N). After the direct accumulation, buffers[F] (F = passes % 2)
+// holds direct light + baked ambient. Each bounce: the views show that bake, every
+// probe captures it (cube map -> L1 SH in the atlas), and the apply pass writes
+// buffers[F] + gathered indirect into buffers[1 - F]. Later bounces capture
+// buffers[1 - F] but still add onto buffers[F], so the result always lands in
+// buffers[1 - F] (giParity = 1).
+
+// Sparse probe lattice over the AO grid: a probe is kept only when one of its 8
+// adjacent cells holds geometry (empty air far from any surface lights nothing),
+// then nudged to the nearest voxel that is clear of geometry on all 6 sides.
+function _giPlaceProbes() {
+	var b = _ovgal_bake, g = b.aoGrid, data = b.aoGridData;
+	var touch = typeof isTouchDevice !== 'undefined' && isTouchDevice;
+	var S = touch ? GI_SPACING_TOUCH : GI_SPACING;
+	var cap = touch ? GI_MAX_PROBES_TOUCH : GI_MAX_PROBES;
+	var Nx = g.Nx, Ny = g.Ny, Nz = g.Nz, vs = g.vs, tilesX = g.tilesX, texW = g.texW;
+	function solid(ix, iy, iz) {   // outside the grid counts as solid
+		if (ix < 0 || iy < 0 || iz < 0 || ix >= Nx || iy >= Ny || iz >= Nz) return true;
+		var tx = iz % tilesX, ty = (iz - tx) / tilesX;
+		return data[(ty * Ny + iy) * texW + (tx * Nx + ix)] !== 0;
+	}
+	function free(ix, iy, iz) {
+		return !solid(ix, iy, iz) && !solid(ix + 1, iy, iz) && !solid(ix - 1, iy, iz)
+			&& !solid(ix, iy + 1, iz) && !solid(ix, iy - 1, iz)
+			&& !solid(ix, iy, iz + 1) && !solid(ix, iy, iz - 1);
+	}
+	var occ = [];
+	for (var iz = 0; iz < Nz; iz++)
+		for (var iy = 0; iy < Ny; iy++)
+			for (var ix = 0; ix < Nx; ix++)
+				if (solid(ix, iy, iz)) occ.push(ix, iy, iz);
+
+	var PX, PY, PZ, active;
+	for (;;) {
+		PX = Math.ceil(Nx * vs / S) + 1;
+		PY = Math.ceil(Ny * vs / S) + 1;
+		PZ = Math.ceil(Nz * vs / S) + 1;
+		var CX = PX - 1, CY = PY - 1, CZ = PZ - 1;
+		var cell = new Uint8Array(CX * CY * CZ);
+		for (var k = 0; k < occ.length; k += 3) {
+			var cx = Math.min(CX - 1, Math.floor((occ[k] + 0.5) * vs / S));
+			var cy = Math.min(CY - 1, Math.floor((occ[k + 1] + 0.5) * vs / S));
+			var cz = Math.min(CZ - 1, Math.floor((occ[k + 2] + 0.5) * vs / S));
+			cell[cx + CX * (cy + CY * cz)] = 1;
+		}
+		active = [];
+		for (var pz = 0; pz < PZ; pz++)
+			for (var py = 0; py < PY; py++)
+				for (var px = 0; px < PX; px++) {
+					var hit = false;
+					for (var z = Math.max(0, pz - 1); z <= Math.min(CZ - 1, pz) && !hit; z++)
+						for (var y = Math.max(0, py - 1); y <= Math.min(CY - 1, py) && !hit; y++)
+							for (var x = Math.max(0, px - 1); x <= Math.min(CX - 1, px) && !hit; x++)
+								if (cell[x + CX * (y + CY * z)]) hit = true;
+					if (hit) active.push(px + PX * (py + PY * pz));
+				}
+		if (active.length <= cap) break;
+		S *= 1.15;
+	}
+
+	var R = Math.min(8, Math.max(2, Math.ceil(0.5 * S / vs)));
+	// A probe must not jump through geometry (e.g. into a vitrine through its glass):
+	// walking from the candidate back to the lattice voxel, free -> solid -> free
+	// means a wall was crossed. Solid all the way to the end is fine (buried start).
+	function reachable(cx, cy, cz, vx, vy, vz) {
+		var n = 2 * Math.max(Math.abs(vx - cx), Math.abs(vy - cy), Math.abs(vz - cz));
+		var hitSolid = false;
+		for (var s = 1; s <= n; s++) {
+			var t = s / n;
+			var sv = solid(Math.round(cx + (vx - cx) * t), Math.round(cy + (vy - cy) * t),
+				Math.round(cz + (vz - cz) * t));
+			if (sv) hitSolid = true;
+			else if (hitSolid) return false;
+		}
+		return true;
+	}
+	function search(vx, vy, vz, wx, wy, wz, ok) {
+		if (ok(vx, vy, vz)) return [vx, vy, vz];
+		for (var rr = 1; rr <= R; rr++) {
+			var best = null, bestD = Infinity;
+			for (var dz = -rr; dz <= rr; dz++)
+				for (var dy = -rr; dy <= rr; dy++)
+					for (var dx = -rr; dx <= rr; dx++) {
+						if (Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz)) !== rr) continue;
+						if (!ok(vx + dx, vy + dy, vz + dz)) continue;
+						if (!reachable(vx + dx, vy + dy, vz + dz, vx, vy, vz)) continue;
+						var ex = g.min.x + (vx + dx + 0.5) * vs - wx;
+						var ey = g.min.y + (vy + dy + 0.5) * vs - wy;
+						var ez = g.min.z + (vz + dz + 0.5) * vs - wz;
+						var d2 = ex * ex + ey * ey + ez * ez;
+						if (d2 < bestD) { bestD = d2; best = [vx + dx, vy + dy, vz + dz]; }
+					}
+			if (best) return best;
+		}
+		return null;
+	}
+	var PW = GI_ATLAS_COLS, rows = Math.ceil(PX * PY * PZ / PW);
+	var pos = new Float32Array(PW * rows * 4);   // w = 1 valid probe, 0 = skip
+	var valid = [];
+	active.forEach(function (i) {
+		var px = i % PX, r = (i - px) / PX, py = r % PY, pz = (r - py) / PY;
+		var wx = g.min.x + px * S, wy = g.min.y + py * S, wz = g.min.z + pz * S;
+		var vx = Math.min(Nx - 1, Math.floor(px * S / vs));
+		var vy = Math.min(Ny - 1, Math.floor(py * S / vs));
+		var vz = Math.min(Nz - 1, Math.floor(pz * S / vs));
+		var best = search(vx, vy, vz, wx, wy, wz, free);
+		if (!best) return;
+		pos[i * 4] = g.min.x + (best[0] + 0.5) * vs;
+		pos[i * 4 + 1] = g.min.y + (best[1] + 0.5) * vs;
+		pos[i * 4 + 2] = g.min.z + (best[2] + 0.5) * vs;
+		pos[i * 4 + 3] = 1;
+		valid.push(i);
+	});
+	return { S: S, PX: PX, PY: PY, PZ: PZ, PW: PW, rows: rows, pos: pos,
+		valid: valid, nActive: active.length };
+}
+
+function _ensureGIShaders(scene) {
+	var S = BABYLON.Effect.ShadersStore;
+	if (S.ovgalGIFragmentShader) return;
+	var eng = scene.getEngine();
+	var lodOK = eng.webGLVersion > 1 || !!eng.getCaps().textureLOD;
+	var lodHeader = (lodOK && eng.webGLVersion < 2) ? "#extension GL_EXT_shader_texture_lod : enable\n" : "";
+	var fetch = lodOK ? "#define FETCH(s, uv) texture2DLodEXT(s, uv, 0.0)\n" : "#define FETCH(s, uv) texture2D(s, uv)\n";
+
+	// Apply pass, on the bake's lightmap-space vertex shader.
+	S.ovgalGIFragmentShader =
+		lodHeader + fetch +
+		"precision highp float;\n" +
+		"varying vec3 vPositionW;\n" +
+		"varying vec3 vNormalW;\n" +
+		"varying vec2 vUV2;\n" +
+		"uniform sampler2D prevTex;\n" +   // direct bake (+ ambient)
+		"uniform sampler2D aoGrid;\n" +
+		"uniform sampler2D shTex;\n" +     // 4 texels per probe: pre-scaled L1 SH (E/pi)
+		"uniform sampler2D probePos;\n" +  // xyz = probe position, w = valid
+		"uniform sampler2D aoSampler;\n" + // this lightmap's baked AO (.r = AO, .g = 1)
+		"uniform vec3 gridMin;\n" +
+		"uniform vec4 gridN;\n" +
+		"uniform vec4 gridTile;\n" +
+		"uniform vec4 giParams;\n" +       // x = strength, y = voxel size, z = AO strength, w = 1: indirect only (debug)
+		"uniform vec3 probeMin;\n" +
+		"uniform vec4 probeN;\n" +         // xyz = lattice counts, w = spacing
+		"uniform vec4 probeTex;\n" +       // x = atlas cols, y = rows, z = SH atlas width, w = SH atlas height
+		"float sampleGrid(vec3 P){\n" +
+		"  vec3 vc = floor((P - gridMin) / giParams.y);\n" +
+		"  if (vc.x < 0.0 || vc.y < 0.0 || vc.z < 0.0 ||\n" +
+		"      vc.x >= gridN.x || vc.y >= gridN.y || vc.z >= gridN.z) return 0.0;\n" +
+		"  float tx = mod(vc.z, gridTile.x);\n" +
+		"  float ty = floor(vc.z / gridTile.x);\n" +
+		"  vec2 gUV = vec2((tx * gridN.x + vc.x + 0.5) / gridTile.z, (ty * gridN.y + vc.y + 0.5) / gridTile.w);\n" +
+		"  return FETCH(aoGrid, gUV).r;\n" +
+		"}\n" +
+		// Same corner de-hug as the bake's voxelShadow: the escape offset keeps rays
+		// that start in a corner from false-hitting the adjacent surface.
+		"float visible(vec3 P0, vec3 Q, vec3 esc){\n" +
+		"  float vs = giParams.y;\n" +
+		"  vec3 L = Q - P0;\n" +
+		"  float dist = length(L);\n" +
+		"  vec3 d = L / max(dist, 1e-4);\n" +
+		"  vec3 off = (esc - d * dot(esc, d)) * (vs * 1.5);\n" +
+		"  float end = dist - vs;\n" +
+		"  for (int s = 1; s <= 96; s++){\n" +
+		"    float t = vs * float(s);\n" +
+		"    if (t > end) break;\n" +
+		"    if (sampleGrid(P0 + d * t + off * (1.0 - t / end)) > 0.5) return 0.0;\n" +
+		"  }\n" +
+		"  return 1.0;\n" +
+		"}\n" +
+		// Fraction of 4 rays, aimed at points spread a quarter lattice step around the
+		// probe, that reach it. One all-or-nothing ray snaps at voxel edges: blocky
+		// shadows behind objects and hard seams where probes drop out.
+		"float softVisible(vec3 P0, vec3 Q, vec3 esc){\n" +
+		"  vec3 d = normalize(Q - P0);\n" +
+		"  vec3 t1 = normalize(cross(d, abs(d.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));\n" +
+		"  vec3 t2 = cross(d, t1);\n" +
+		"  float a = 0.177 * probeN.w;\n" +   // 0.25 * S / sqrt(2) per axis
+		"  float v = 0.0;\n" +
+		"  for (int r = 0; r < 4; r++){\n" +
+		"    float fr = float(r);\n" +
+		"    vec2 sg = vec2(mod(fr, 2.0), floor(fr / 2.0)) * 2.0 - 1.0;\n" +
+		"    v += visible(P0, Q + (t1 * sg.x + t2 * sg.y) * a, esc);\n" +
+		"  }\n" +
+		"  return v * 0.25;\n" +
+		"}\n" +
+		"vec2 atlasRC(float i){\n" +
+		"  float row = floor(i / probeTex.x);\n" +
+		"  return vec2(i - row * probeTex.x, row);\n" +
+		"}\n" +
+		"void main(void){\n" +
+		"  vec3 N = normalize(vNormalW);\n" +
+		"  float vs = giParams.y;\n" +
+		"  vec2 e = vec2(vs, 0.0);\n" +
+		"  vec3 Ps = vPositionW;\n" +
+		"  vec3 esc = vec3(\n" +
+		"    sampleGrid(Ps - e.xyy) - sampleGrid(Ps + e.xyy),\n" +
+		"    sampleGrid(Ps - e.yxy) - sampleGrid(Ps + e.yxy),\n" +
+		"    sampleGrid(Ps - e.yyx) - sampleGrid(Ps + e.yyx));\n" +
+		"  vec3 P = Ps + N * vs * 1.5;\n" +
+		"  vec3 g = (P - probeMin) / probeN.w;\n" +
+		"  vec3 base = clamp(floor(g), vec3(0.0), probeN.xyz - 2.0);\n" +
+		"  vec3 f = clamp(g - base, 0.0, 1.0);\n" +
+		"  vec3 sum = vec3(0.0);\n" +
+		"  float wsum = 0.0;\n" +
+		// k < 8: the 8 corners of the cell around P, trilinear. A texel in a
+		// wall/ceiling corner can have all 8 behind walls or unplaceable (no light:
+		// dark blobs repeating with the lattice); only then, widen to the cell's
+		// 4x4x4 neighbourhood, weighted by inverse squared distance.
+		"  for (int k = 0; k < 72; k++){\n" +
+		"    if (k == 8 && wsum > 1e-5) break;\n" +
+		"    vec3 o;\n" +
+		"    float wd = 1.0;\n" +
+		"    if (k < 8){\n" +
+		"      float fk = float(k);\n" +
+		"      o = vec3(mod(fk, 2.0), mod(floor(fk / 2.0), 2.0), floor(fk / 4.0));\n" +
+		"      vec3 tri = mix(1.0 - f, f, o);\n" +
+		"      wd = tri.x * tri.y * tri.z;\n" +
+		"    } else {\n" +
+		"      float q = float(k - 8);\n" +
+		"      o = vec3(mod(q, 4.0), mod(floor(q / 4.0), 4.0), floor(q / 16.0)) - 1.0;\n" +
+		"      if (o.x >= 0.0 && o.x <= 1.0 && o.y >= 0.0 && o.y <= 1.0 && o.z >= 0.0 && o.z <= 1.0) continue;\n" +
+		"    }\n" +
+		"    vec3 pc = base + o;\n" +
+		"    if (any(lessThan(pc, vec3(0.0))) || any(greaterThan(pc, probeN.xyz - 1.0))) continue;\n" +
+		"    float idx = pc.x + probeN.x * (pc.y + probeN.y * pc.z);\n" +
+		"    vec2 rc = atlasRC(idx);\n" +
+		"    vec4 pp = FETCH(probePos, (rc + 0.5) / probeTex.xy);\n" +
+		"    if (pp.w < 0.5) continue;\n" +
+		"    vec3 dv = pp.xyz - P;\n" +
+		"    if (k >= 8){\n" +
+		"      if (dot(dv, N) <= 0.0) continue;\n" +   // behind the receiving surface
+		"      wd = 1.0 / max(dot(dv, dv), 0.0625 * probeN.w * probeN.w);\n" +
+		"    }\n" +
+		"    float wn = dot(normalize(dv), N) * 0.5 + 0.5;\n" +
+		"    float w = wd * (wn * wn + 0.2);\n" +
+		"    if (w < 1e-5) continue;\n" +
+		"    float vis = softVisible(P, pp.xyz, esc);\n" +
+		"    if (vis < 0.01) continue;\n" +
+		"    w *= vis;\n" +
+		"    float sx = rc.x * 4.0 + 0.5, sv = (rc.y + 0.5) / probeTex.w;\n" +
+		"    vec3 c0 = FETCH(shTex, vec2(sx / probeTex.z, sv)).rgb;\n" +
+		"    vec3 c1 = FETCH(shTex, vec2((sx + 1.0) / probeTex.z, sv)).rgb;\n" +
+		"    vec3 c2 = FETCH(shTex, vec2((sx + 2.0) / probeTex.z, sv)).rgb;\n" +
+		"    vec3 c3 = FETCH(shTex, vec2((sx + 3.0) / probeTex.z, sv)).rgb;\n" +
+		"    sum += w * (c0 + c1 * N.y + c2 * N.z + c3 * N.x);\n" +
+		"    wsum += w;\n" +
+		"  }\n" +
+		"  vec3 ind = wsum > 1e-5 ? max(sum / wsum, vec3(0.0)) : vec3(0.0);\n" +
+		// Probes are too coarse for contact shadow: darken by the baked AO, as the
+		// bake does its ambient seed, so the bounce doesn't wash corners flat.
+		"  vec2 ao2 = texture2D(aoSampler, vUV2).rg;\n" +
+		"  float ao = ao2.y > 0.0 ? clamp(ao2.x / ao2.y, 0.0, 1.0) : 1.0;\n" +
+		"  ind *= mix(1.0, ao, giParams.z);\n" +
+		"  vec3 direct = giParams.w > 0.5 ? vec3(0.0) : texture2D(prevTex, vUV2).rgb;\n" +
+		"  gl_FragColor = vec4(direct + ind * giParams.x, 1.0);\n" +
+		"}\n";
+}
+
+// SH projection of one captured cube into its probe's 4 atlas texels. The quad is
+// squeezed onto those texels (shRect, NDC), so no per-probe viewport is needed.
+// Texel c of the probe stores coefficient c, pre-scaled so the apply pass reads
+// irradiance / pi directly: E/pi = sum A_l/pi * L_lm * Y_lm(N), with the Y_lm(N) basis
+// constant folded in: 0.282095^2 for L0, (2/3)*0.488603^2 * (y, z, x) for L1.
+var GI_SH_VERTEX =
+	"precision highp float;\n" +
+	"attribute vec2 position;\n" +
+	"uniform vec4 shRect;\n" +
+	"void main(void){\n" +
+	"  gl_Position = vec4(shRect.xy + (position * 0.5 + 0.5) * shRect.zw, 0.0, 1.0);\n" +
+	"}\n";
+var GI_SH_FRAGMENT =
+	"precision highp float;\n" +
+	"uniform samplerCube cubeSampler;\n" +
+	"uniform float shX;\n" +   // first atlas column of this probe
+	"vec3 faceDir(int f, float u, float v){\n" +
+	"  if (f == 0) return vec3(1.0, u, v);\n" +
+	"  if (f == 1) return vec3(-1.0, u, v);\n" +
+	"  if (f == 2) return vec3(u, 1.0, v);\n" +
+	"  if (f == 3) return vec3(u, -1.0, v);\n" +
+	"  if (f == 4) return vec3(u, v, 1.0);\n" +
+	"  return vec3(u, v, -1.0);\n" +
+	"}\n" +
+	"void main(void){\n" +
+	"  float c = floor(gl_FragCoord.x - shX);\n" +
+	"  vec4 sel = vec4(c < 0.5 ? 1.0 : 0.0, abs(c - 1.0) < 0.5 ? 1.0 : 0.0,\n" +
+	"                  abs(c - 2.0) < 0.5 ? 1.0 : 0.0, c > 2.5 ? 1.0 : 0.0);\n" +
+	"  vec3 acc = vec3(0.0);\n" +
+	"  float wsum = 0.0;\n" +
+	"  for (int f = 0; f < 6; f++){\n" +
+	"    for (int j = 0; j < 16; j++){\n" +
+	"      for (int i = 0; i < 16; i++){\n" +
+	"        float u = (float(i) + 0.5) / 8.0 - 1.0;\n" +
+	"        float v = (float(j) + 0.5) / 8.0 - 1.0;\n" +
+	"        float q = 1.0 + u * u + v * v;\n" +
+	"        float w = 1.0 / (q * sqrt(q));\n" +   // solid angle of the texel
+	"        vec3 d = normalize(faceDir(f, u, v));\n" +
+	"        float y = dot(sel, vec4(0.0795775, 0.1591549 * d.y, 0.1591549 * d.z, 0.1591549 * d.x));\n" +
+	"        acc += textureCube(cubeSampler, vec3(d.x, -d.y, d.z)).rgb * (w * y);\n" +   // probe cube is Y-mirrored (+Y face looks down)
+	"        wsum += w;\n" +
+	"      }\n" +
+	"    }\n" +
+	"  }\n" +
+	"  gl_FragColor = vec4(acc * (12.566371 / wsum), 1.0);\n" +
+	"}\n";
+
+// Build GI resources and compile everything the capture and apply passes render
+// with. Leaves b.gi.ready false (GI skipped) on any missing capability.
+async function _giPrepare(scene, yieldFn) {
+	var b = _ovgal_bake;
+	if (!GI_MODE || !b.aoGrid || !b.aoGridData || !b.baked.length) return;
+	var engine = scene.getEngine();
+	var caps = engine.getCaps();
+	if (!caps.textureFloat || !caps.textureHalfFloatRender) {
+		console.warn("GI: no float texture / half-float render support — skipped");
+		return;
+	}
+	_ensureGIShaders(scene);
+	if (!b.giMat) {
+		b.giMat = new BABYLON.ShaderMaterial("ovgalGI", scene,
+			{ vertex: "ovgalBake", fragment: "ovgalGI" },
+			{
+				attributes: ["position", "normal", "uv2"],
+				uniforms: ["world", "gridMin", "gridN", "gridTile", "giParams",
+					"probeMin", "probeN", "probeTex"],
+				samplers: ["prevTex", "aoGrid", "shTex", "probePos", "aoSampler"]
+			});
+		b.giMat.backFaceCulling = false;
+	}
+	if (!b.gi) {
+		var gi = _giPlaceProbes();
+		gi.posTex = new BABYLON.RawTexture(gi.pos, gi.PW, gi.rows,
+			BABYLON.Constants.TEXTUREFORMAT_RGBA, scene, false, false,
+			BABYLON.Texture.NEAREST_SAMPLINGMODE, BABYLON.Constants.TEXTURETYPE_FLOAT);
+		gi.shRTT = new BABYLON.RenderTargetTexture("ovgalGISH",
+			{ width: gi.PW * 4, height: gi.rows }, scene, false, true,
+			BABYLON.Constants.TEXTURETYPE_HALF_FLOAT, false,
+			BABYLON.Texture.NEAREST_SAMPLINGMODE, false);
+		[gi.posTex, gi.shRTT].forEach(function (t) {
+			t.wrapU = BABYLON.Texture.CLAMP_ADDRESSMODE;
+			t.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
+		});
+		gi.renderer = new BABYLON.EffectRenderer(engine);
+		gi.wrapper = new BABYLON.EffectWrapper({
+			engine: engine, name: "ovgalGISH",
+			vertexShader: GI_SH_VERTEX, fragmentShader: GI_SH_FRAGMENT,
+			attributeNames: ["position"], uniformNames: ["shRect", "shX"],
+			samplerNames: ["cubeSampler"]
+		});
+		gi.wrapper.onApplyObservable.add(function () {
+			var eff = gi.wrapper.effect, c = gi.cur;
+			eff.setTexture("cubeSampler", gi.probe.cubeTexture);
+			eff.setVector4("shRect", c.rect);
+			eff.setFloat("shX", c.x);
+		});
+		gi.ready = false;
+		b.gi = gi;
+		var g = b.aoGrid;
+		console.log("GI: " + gi.valid.length + " probe(s) of " + gi.nActive + " active, lattice "
+			+ gi.PX + "x" + gi.PY + "x" + gi.PZ + " @ " + gi.S.toFixed(2) + "m (voxel "
+			+ g.vs.toFixed(3) + "m), " + GI_MODE + " bounce(s)");
+	}
+	var gi2 = b.gi;
+	if (!gi2.valid.length) return;
+	// Every material the capture renders, plus the apply shader.
+	var seen = [], jobs = [b.giMat.forceCompilationAsync(b.baked[0].mesh)];
+	b.baked.forEach(function (it) {
+		var mat = it.mesh.material;
+		if (!mat || seen.indexOf(mat) !== -1) return;
+		seen.push(mat);
+		jobs.push(mat.forceCompilationAsync(it.mesh));
+	});
+	await Promise.all(jobs);
+	for (var t = 0; t < 600 && !(gi2.wrapper.effect && gi2.wrapper.effect.isReady()); t++) await yieldFn();
+	gi2.ready = !!(gi2.wrapper.effect && gi2.wrapper.effect.isReady());
+	if (!gi2.ready) console.warn("GI: SH shader never compiled — skipped");
+}
+
+function _giReady() {
+	var b = _ovgal_bake;
+	return !!(GI_MODE && b.gi && b.gi.ready && b.gi.valid.length);
+}
+
+// One reused capture probe over the baked room only: no artworks, no emitters.
+function _giBegin() {
+	var b = _ovgal_bake, gi = b.gi, g = b.aoGrid, m = b.giMat;
+	var rp = new BABYLON.ReflectionProbe("ovgalGIProbe", GI_CUBE, b.scene, false, true);
+	rp.cubeTexture.renderList = b.baked.map(function (it) { return it.mesh; });
+	rp.cubeTexture.clearColor = new BABYLON.Color4(0, 0, 0, 1);
+	gi.probe = rp;
+	m.setVector3("gridMin", new BABYLON.Vector3(g.min.x, g.min.y, g.min.z));
+	m.setVector4("gridN", new BABYLON.Vector4(g.Nx, g.Ny, g.Nz, 0));
+	m.setVector4("gridTile", new BABYLON.Vector4(g.tilesX, g.tilesY, g.texW, g.texH));
+	m.setVector4("giParams", new BABYLON.Vector4(GI_STRENGTH, g.vs, b.aoStrength, GI_DEBUG ? 1 : 0));
+	m.setVector3("probeMin", new BABYLON.Vector3(g.min.x, g.min.y, g.min.z));
+	m.setVector4("probeN", new BABYLON.Vector4(gi.PX, gi.PY, gi.PZ, gi.S));
+	m.setVector4("probeTex", new BABYLON.Vector4(gi.PW, gi.rows, gi.PW * 4, gi.rows));
+	m.setTexture("aoGrid", b.aoGridTex);
+	m.setTexture("shTex", gi.shRTT);
+	m.setTexture("probePos", gi.posTex);
+}
+
+// Point every view at the bake the probes should see: direct (bounce 0), then
+// the previous bounce's result.
+function _giPointViews(bounce) {
+	var b = _ovgal_bake;
+	var F = b.passes.length % 2;
+	var idx = bounce === 0 ? F : 1 - F;
+	var done = [];
+	b.baked.forEach(function (it) {
+		var buf = it.lm.buffers[idx];
+		if (!it.live) { it.view.setTexture("lightSampler", buf); return; }
+		if (done.indexOf(it.lm) !== -1) return;
+		done.push(it.lm);
+		it.lm.liveLM.setTexture("lightSampler", buf);
+		it.lm.liveLM.render();
+	});
+}
+
+// Capture valid probe n and project it into its 4 SH atlas texels.
+function _giCaptureProbe(n) {
+	var gi = _ovgal_bake.gi, i = gi.valid[n];
+	gi.probe.position.set(gi.pos[i * 4], gi.pos[i * 4 + 1], gi.pos[i * 4 + 2]);
+	gi.probe.cubeTexture.render();
+	var col = i % gi.PW, row = (i - col) / gi.PW, W = gi.PW * 4, H = gi.rows;
+	gi.cur = { x: col * 4, rect: new BABYLON.Vector4(col * 4 / W * 2 - 1, row / H * 2 - 1, 8 / W, 2 / H) };
+	gi.renderer.render(gi.wrapper, gi.shRTT);
+}
+
+// buffers[F] + gathered indirect -> buffers[1 - F], every lightmap.
+function _giApply() {
+	var b = _ovgal_bake, m = b.giMat;
+	var F = b.passes.length % 2;
+	b.lightmaps.forEach(function (lm) {
+		var out = lm.buffers[1 - F];
+		m.setTexture("prevTex", lm.buffers[F]);
+		m.setTexture("aoSampler", lm.aoBuffer);
+		lm.meshes.forEach(function (mesh) { out.setMaterialForRendering(mesh, m); });
+		out.render();
+		lm.meshes.forEach(function (mesh) { out.setMaterialForRendering(mesh, b.material); });
+	});
+	b.giParity = 1;
+}
+
+function _giEnd() {
+	var gi = _ovgal_bake.gi;
+	if (gi.probe) { gi.probe.dispose(); gi.probe = null; }
+}
+
+function _giDispose() {
+	var b = _ovgal_bake;
+	if (!b || !b.gi) return;
+	var gi = b.gi;
+	if (gi.probe) gi.probe.dispose();
+	gi.posTex.dispose();
+	gi.shRTT.dispose();
+	gi.wrapper.dispose();
+	gi.renderer.dispose();
+	b.gi = null;
 }
 
 // Flat live floors get a planar mirror, re-rendered every frame from the reflected
@@ -2116,6 +2613,10 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 				await step(74);
 				_runAO();
 				timer.mark("ao-render");
+				if (GI_MODE) {
+					await _giPrepare(scene, paintYield);
+					timer.mark("gi-prepare");
+				}
 				await step(82);
 
 				if (paced && _runBakeSetup()) {
@@ -2128,6 +2629,8 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 					var P = _ovgal_bake.passes.length;
 					var total = P * list.length;
 					var unit_ = 0;
+					var giOn = _giReady();
+					var span = giOn ? 12 : 17;
 					_ovgal_bake.baked.forEach(function (it) { if (it.view) it.view.unfreeze(); });
 					// ?bakeprofile=1: GPU time of shadow-map renders vs per-mesh accumulation.
 					prof = BAKE_PROFILE ? _bakeProfiler(engine) : null;
@@ -2143,7 +2646,7 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 							unit_++;
 							// ~120 ms of work per visible step: smooth bar, ~15% overhead.
 							if (performance.now() - last_ > 120) {
-								report(82 + Math.round(17 * unit_ / total));   // 82 -> 99
+								report(82 + Math.round(span * unit_ / total));   // 82 -> 99 (94 with GI)
 								if (prof) _bakeGpuSync(engine);   // profiling: keep GPU work out of the wait
 								var y0 = performance.now();
 								await paintYield();
@@ -2153,6 +2656,27 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 						}
 					}
 					timer.mark("accumulate");
+					if (giOn) {
+						// Indirect bounces: capture every probe (yielding ~120 ms), then gather.
+						var gi = _ovgal_bake.gi, nv = gi.valid.length;
+						_giBegin();
+						for (var bounce = 0; bounce < GI_MODE; bounce++) {
+							_giPointViews(bounce);
+							for (var n = 0; n < nv; n++) {
+								_giCaptureProbe(n);
+								if (performance.now() - last_ > 120) {
+									report(94 + Math.round(5 * (bounce * nv + n) / (GI_MODE * nv)));
+									var y1 = performance.now();
+									await paintYield();
+									timer.yielded(performance.now() - y1);
+									last_ = performance.now();
+								}
+							}
+							_giApply();
+						}
+						_giEnd();
+						timer.mark("gi");
+					}
 					_ovgal_bake.baked.forEach(_commitBakeView);
 					_freeBakeScratch();
 					timer.mark("commit");
