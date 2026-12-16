@@ -1030,10 +1030,38 @@ function applyStudioMaterial(mat, scene) {
 }
 function _isStudioLitMesh(m) {
 	var mat = m.material;
+	if (_isBakedModelMesh(m)) return false;
 	var isModel = !!(m.metadata && m.metadata.ovgal_model);
 	if (!isModel && !(mat && /^(IBL|UNLIT)_/.test(mat.name || ''))) return false;
 	if (mat) applyStudioMaterial(mat, m.getScene());
 	return true;
+}
+
+// A 3dfile mesh exported with a lightmap UV (UV2) is baked like the room, whatever its
+// material prefix, except UNLIT_. It keeps its own material: the lightmap multiplies
+// the studio-lit result (_makeModelMaterial), so normal maps and reflections survive.
+function _isBakedModelMesh(m) {
+	return !!(m.metadata && m.metadata.ovgal_model)
+		&& !(m.material && /^UNLIT_/.test(m.material.name || ''))
+		&& !!m.isVerticesDataPresent && m.isVerticesDataPresent(BABYLON.VertexBuffer.UV2Kind);
+}
+
+// Transparent model parts (a vitrine's glass) would black out what they enclose.
+function _isTransparentModelMesh(m) {
+	return !!(m.metadata && m.metadata.ovgal_model) && !!m.material
+		&& typeof m.material.needAlphaBlending === 'function' && m.material.needAlphaBlending();
+}
+
+// Per-mesh copy of a model's material with the baked light multiplied in. The room's
+// ambient is in the lightmap, so the runtime hemispheric lights must skip the mesh.
+function _makeModelMaterial(mesh, orig, lightmap) {
+	var mat = orig.clone("bakeModel_" + mesh.name);
+	mat.lightmapTexture = lightmap;
+	mat.useLightmapAsShadowmap = true;
+	[_ovgal_lights.ambientUp, _ovgal_lights.ambientDown].forEach(function (l) {
+		if (l && l.excludedMeshes.indexOf(mesh) < 0) l.excludedMeshes.push(mesh);
+	});
+	return mat;
 }
 
 // A room surface the bake covers (shadow caster, AO receiver, lightmap target):
@@ -1053,7 +1081,8 @@ function _isBakeableMesh(m) {
 // purely decorative. Text panels (metadata.ovgal_text_panel, set by populate_template)
 // are the same kind of bare lettering a centimetre off the wall.
 function _isBakeOccluder(m) {
-	return _isBakeableMesh(m) && !m.name.match(/^lbl_plaque_/) && !m.name.match(/^T_/) && !_isTextPanelMesh(m);
+	return _isBakeableMesh(m) && !m.name.match(/^lbl_plaque_/) && !m.name.match(/^T_/) && !_isTextPanelMesh(m)
+		&& !_isTransparentModelMesh(m);
 }
 
 function _isTextPanelMesh(m) {
@@ -1496,7 +1525,7 @@ function _bakeMesh(scene, mesh, lm) {
 		mesh.alwaysSelectAsActiveMesh = true;
 		b.baked.push({ mesh: mesh, lm: res.lm, orig: res.orig,
 			view: res.view, hasAlbedo: res.hasAlbedo,
-			live: res.live, liveMat: res.liveMat });
+			live: res.live, liveMat: res.liveMat, model: res.model });
 		return;
 	}
 
@@ -1517,13 +1546,17 @@ function _bakeMesh(scene, mesh, lm) {
 
 	// Live material: keep the author's graph (per-mesh clone) and feed it the
 	// seam-filled lightmap instead of handing the mesh to the display shader.
-	if (_isLiveMaterial(orig)) {
+	// 3dfile meshes take the same route: their own material, fed the seam-filled copy.
+	var isModel = !!mesh.metadata.ovgal_model;
+	if (isModel || _isLiveMaterial(orig)) {
 		// One seam-filled copy per lightmap, shared by its live meshes.
 		if (!lm.liveLM) lm.liveLM = _makeLiveLightmap(scene, lm.name, lm.size, buffers[0]);
-		var liveMat = _makeLiveMaterial(mesh, orig, lm.liveLM);
+		if (isModel) lm.liveLM.coordinatesIndex = 1;   // standard materials read it on UV2
+		var liveMat = isModel ? _makeModelMaterial(mesh, orig, lm.liveLM)
+			: _makeLiveMaterial(mesh, orig, lm.liveLM);
 		mesh.material = liveMat;
 		var liveRes = { lm: lm, orig: orig, view: null, hasAlbedo: false,
-			live: true, liveMat: liveMat };
+			live: true, liveMat: liveMat, model: isModel };
 		mesh.metadata.ovgal_bake = liveRes;
 		b.baked.push(Object.assign({ mesh: mesh }, liveRes));
 		return;
@@ -1785,7 +1818,7 @@ function _makeFloorMirror(scene, y, renderList, glow, boost, blur) {
 function setupLiveReflections() {
 	var b = _ovgal_bake;
 	if (!b || !b.scene || !b.baked) return;
-	var live = b.baked.filter(function (it) { return it.live; });
+	var live = b.baked.filter(function (it) { return it.live && !it.model; });
 	if (!live.length) return;
 	var scene = b.scene;
 	var liveMeshes = live.map(function (it) { return it.mesh; });
