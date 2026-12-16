@@ -2010,6 +2010,11 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 			visible: true,
 			baked: []
 		});
+		// Mobile tier: half the density is a quarter of the lightmap memory, the
+		// difference between a phone keeping the tab and reloading it.
+		if (typeof isTouchDevice !== 'undefined' && isTouchDevice) {
+			_ovgal_bake.texelDensity = BAKE_DEFAULTS.texelDensity / 2;
+		}
 		window._bake = _ovgal_bake;
 		_refreshBakeAngles();
 	}
