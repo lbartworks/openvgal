@@ -1582,8 +1582,24 @@ function _bakeMesh(scene, mesh, lm) {
 		return;
 	}
 
+	var view = _makeDisplayView(mesh, orig, lm, buffers[0]);
+	var albedo = view.ovgalHasAlbedo;
+	mesh.material = view;
+
+	// Remember this mesh's bake resources so a room re-entry reuses them (see the
+	// reuse guard at the top of this function) instead of leaking new ones.
+	if (!mesh.metadata) mesh.metadata = {};
+	mesh.metadata.ovgal_bake = { lm: lm, orig: orig, view: view, hasAlbedo: !!albedo };
+
+	b.baked.push({ mesh: mesh, lm: lm, orig: orig, view: view, hasAlbedo: !!albedo });
+}
+
+// Display-shader clone for one mesh: albedo from its original material x lightTex.
+function _makeDisplayView(mesh, orig, lm, lightTex) {
+	var b = _ovgal_bake;
 	var albedo = _findAlbedoTexture(orig);
 	var view = b.displayMat.clone("bakeView_" + mesh.name);
+	view.ovgalHasAlbedo = !!albedo;
 	view.setFloat("hasAlbedo", albedo ? 1.0 : 0.0);
 	// No base-color texture: fall back to the material's flat color factor so
 	// solid-colored BSDF materials keep their color instead of rendering white.
@@ -1597,19 +1613,12 @@ function _bakeMesh(scene, mesh, lm) {
 	view.setVector4("uvScaleOffset", albedo
 		? new BABYLON.Vector4(albedo.uScale, albedo.vScale, albedo.uOffset, albedo.vOffset)
 		: new BABYLON.Vector4(1, 1, 0, 0));
-	view.setTexture("albedoSampler", albedo || buffers[0]);  // dummy bind if no albedo
-	view.setTexture("lightSampler", buffers[0]);
+	view.setTexture("albedoSampler", albedo || lightTex);  // dummy bind if no albedo
+	view.setTexture("lightSampler", lightTex);
 	view.setVector2("lmTexel", new BABYLON.Vector2(1.0 / lm.size, 1.0 / lm.size));
 	view.backFaceCulling = (orig && typeof orig.backFaceCulling === "boolean")
 		? orig.backFaceCulling : true;
-	mesh.material = view;
-
-	// Remember this mesh's bake resources so a room re-entry reuses them (see the
-	// reuse guard at the top of this function) instead of leaking new ones.
-	if (!mesh.metadata) mesh.metadata = {};
-	mesh.metadata.ovgal_bake = { lm: lm, orig: orig, view: view, hasAlbedo: !!albedo };
-
-	b.baked.push({ mesh: mesh, lm: lm, orig: orig, view: view, hasAlbedo: !!albedo });
+	return view;
 }
 
 // Bind the per-light-invariant uniforms shared by every mesh's bake. Returns
@@ -2177,8 +2186,19 @@ function _giBegin() {
 	var rp = new BABYLON.ReflectionProbe("ovgalGIProbe", GI_CUBE, b.scene, false, true);
 	// Small props (< GI_MIN_AREA m² of lightmap) are invisible at 16² faces but cost
 	// a draw per face per probe; leave them out of the capture.
-	rp.cubeTexture.renderList = b.baked.filter(function (it) { return it.lm.area >= GI_MIN_AREA; })
-		.map(function (it) { return it.mesh; });
+	var cap = b.baked.filter(function (it) { return it.lm.area >= GI_MIN_AREA; });
+	rp.cubeTexture.renderList = cap.map(function (it) { return it.mesh; });
+	// Live meshes draw with their full node material; the probe only needs albedo x
+	// lightmap, so give them the cheap display shader for the capture.
+	gi.capMats = [];
+	gi.capReady = [];   // awaited by the caller: an uncompiled material is skipped by the cube
+	cap.forEach(function (it) {
+		if (!it.live || !it.lm.liveLM) return;
+		var v = _makeDisplayView(it.mesh, it.orig, it.lm, it.lm.liveLM);
+		rp.cubeTexture.setMaterialForRendering(it.mesh, v);
+		gi.capMats.push(v);
+		gi.capReady.push(v.forceCompilationAsync(it.mesh));
+	});
 	rp.cubeTexture.clearColor = new BABYLON.Color4(0, 0, 0, 1);
 	gi.probe = rp;
 	m.setVector3("gridMin", new BABYLON.Vector3(g.min.x, g.min.y, g.min.z));
@@ -2238,6 +2258,7 @@ function _giApply() {
 function _giEnd() {
 	var gi = _ovgal_bake.gi;
 	if (gi.probe) { gi.probe.dispose(); gi.probe = null; }
+	if (gi.capMats) { gi.capMats.forEach(function (m) { m.dispose(); }); gi.capMats = null; }
 }
 
 function _giDispose() {
@@ -2664,6 +2685,7 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 						// Indirect bounces: capture every probe (yielding ~120 ms), then gather.
 						var gi = _ovgal_bake.gi, nv = gi.valid.length;
 						_giBegin();
+						await Promise.all(gi.capReady);
 						for (var bounce = 0; bounce < GI_MODE; bounce++) {
 							_giPointViews(bounce);
 							for (var n = 0; n < nv; n++) {
