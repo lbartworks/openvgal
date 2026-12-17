@@ -8,14 +8,12 @@ var _ovgal_lights = {
 };
 
 // ---------------------------------------------------------------------------
-// Bake tuning presets — the single source of truth for every value the debug
-// sliders expose. Once the sliders are removed these become the fixed bake
-// settings; edit them here. Per-light cone angle/color authored in the GLB
-// still override intensity/innerDeg/outerDeg/color at bake time (see _runBake);
+// Bake tuning presets — the fixed bake settings; edit them here. Per-light cone angle/color authored in the GLB
+// still override intensity/innerDeg/outerDeg/color at bake time (see _bindBakePass);
 // these are the fallback used when nothing is authored.
 var BAKE_DEFAULTS = {
 	intensity: 0.65,     // spot brightness multiplier
-	maxDist: 12.0,       // light reach in meters ("reach" slider)
+	maxDist: 12.0,       // light reach in meters
 	innerDeg: 12.0,      // cone inner angle (full brightness)
 	outerDeg: 48.5,      // cone outer angle (falloff to zero)
 	color: { r: 1.0, g: 0.97, b: 0.93 },
@@ -238,8 +236,8 @@ function _collectConesFromFixtures(scene) {
 		// narrow side. Capped per axis and by the global light budget.
 		var nu = Math.min(BAKE_RECT_MAX_PER_AXIS, Math.max(1, Math.round(2 * U.h / BAKE_RECT_SPACING)));
 		var nv = Math.min(BAKE_RECT_MAX_PER_AXIS, Math.max(1, Math.round(2 * V.h / BAKE_RECT_SPACING)));
-		// Authored per-fixture intensity (F_..._I{value}); null falls back to the
-		// global slider in the bake driver.
+		// Authored per-fixture intensity (F_..._I{value}); null falls back to
+		// BAKE_DEFAULTS.intensity in the bake driver.
 		var intensity = _parseNameSuffix(fixture.name, "I");
 		panels.push({ pos: pos, aim: aim, U: U, V: V, nu: nu, nv: nv, intensity: intensity });
 	}
@@ -338,7 +336,7 @@ function _collectConesFromSpotLights(scene, nameFilter) {
 		// .innerAngle (FULL cone angles, radians). Our cone math compares against
 		// the cosine of the half-angle (dot of fragment dir vs axis), so halve.
 		// innerAngle is often 0 (exporters omit it) -> leave cosInner null so the
-		// bake falls back to the global softness slider.
+		// bake falls back to BAKE_DEFAULTS.innerDeg.
 		var cosOuter = (typeof spot.angle === 'number' && spot.angle > 0)
 			? Math.cos(spot.angle * 0.5) : null;
 		var cosInner = (typeof spot.innerAngle === 'number' && spot.innerAngle > 0)
@@ -351,9 +349,9 @@ function _collectConesFromSpotLights(scene, nameFilter) {
 		// so it is ignored for authoring — falling back to it only when the light
 		// has no parent node at all.
 		//   _I<value> -> per-light intensity (e.g. _I10). Absent -> null, so the
-		//                bake falls back to the global intensity slider.
+		//                bake falls back to BAKE_DEFAULTS.intensity.
 		//   _R<value> -> per-light reach (splash distance falloff radius, meters).
-		//                Absent -> null, so the bake falls back to the reach slider.
+		//                Absent -> null, so the bake falls back to BAKE_DEFAULTS.maxDist.
 		//                Ignored for suns (a sun has no distance falloff by definition).
 		// The sun_/splash_ PREFIX chooses the light model: sun = parallel rays along the
 		// aim, no cone, no falloff, orthographic shadow; splash = divergent cone + reach.
@@ -1393,8 +1391,7 @@ function _buildAOGrid(scene) {
 }
 
 // Run the AO pass: one render per mesh, ray-marching the occupancy grid into its
-// AO buffer (.r = ambient occlusion). Radius/offset are runtime params, so the AO
-// sliders re-run this; the grid itself is geometry-only and never rebuilt here.
+// AO buffer (.r = ambient occlusion). Radius/offset are runtime params; the grid itself is geometry-only and never rebuilt here.
 function _runAO() {
 	var b = _ovgal_bake;
 	var m = b.aoMat;
@@ -1415,9 +1412,7 @@ function _runAO() {
 	b.lightmaps.forEach(function (lm) { lm.aoBuffer.render(); });
 }
 
-// One half-float ping-pong accumulation target for a mesh. Module level (rather
-// than a closure in _bakeMesh) so _restoreBakeScratch can rebuild whichever half
-// _freeBakeScratch dropped after the last bake committed.
+// One half-float ping-pong accumulation target for a lightmap.
 function _makeBakeBuf(lm, tag) {
 	var b = _ovgal_bake;
 	var rtt = new BABYLON.RenderTargetTexture(
@@ -1489,18 +1484,8 @@ function _lightmapSize(area, uvArea) {
 }
 
 // One lightmap (two ping-pong buffers + AO buffer) shared by a group of meshes.
-// Reused on a re-bake when every mesh still points at the same lightmap.
 function _bakeLightmap(scene, meshes) {
 	var b = _ovgal_bake;
-	var md = meshes[0].metadata && meshes[0].metadata.ovgal_bake;
-	var old = md && md.lm;
-	if (old && old.meshes.length === meshes.length && meshes.every(function (m) {
-		return m.metadata && m.metadata.ovgal_bake && m.metadata.ovgal_bake.lm === old;
-	})) {
-		b.lightmaps.push(old);
-		return old;
-	}
-
 	var lm = { name: meshes[0].name.replace(/_primitive\d+$/, ""), meshes: meshes, liveLM: null };
 	var a = _lightmapArea(meshes);
 	lm.area = a.area;
@@ -1526,28 +1511,11 @@ function _bakeLightmap(scene, meshes) {
 }
 
 // Give a mesh its display material, reading the lightmap lm it shares with its
-// group (see _bakeLightmap). The lightmap content is rendered later by _runBake
+// group (see _bakeLightmap). The lightmap content is rendered later by the bake loop
 // (its buffers are driven manually, NOT added to scene.customRenderTargets — we
 // don't want per-frame auto-refresh).
 function _bakeMesh(scene, mesh, lm) {
 	var b = _ovgal_bake;
-
-	// Reuse this mesh's bake resources on room re-entry. Galleries are cached in an
-	// AssetContainer; on return the mesh and its display material survive, but the
-	// lightmap render-target *contents* are lost, so setupLightmapBake runs again to
-	// refill them (via _runBake). Keep the original allocations — and the real
-	// pre-bake material captured on first bake — rather than rebuilding: recreating
-	// would leak render targets and re-read the display shader as the source albedo,
-	// rendering the surface white.
-	var res = mesh.metadata && mesh.metadata.ovgal_bake;
-	if (res) {
-		mesh.material = res.live ? res.liveMat : res.view;
-		mesh.alwaysSelectAsActiveMesh = true;
-		b.baked.push({ mesh: mesh, lm: res.lm, orig: res.orig,
-			view: res.view, hasAlbedo: res.hasAlbedo,
-			live: res.live, liveMat: res.liveMat, model: res.model });
-		return;
-	}
 
 	var buffers = lm.buffers;
 
@@ -1560,7 +1528,7 @@ function _bakeMesh(scene, mesh, lm) {
 	// lightmap (UV2), via the display shader. Albedo is read from the original
 	// material (no NodeMaterial rewiring); meshes without a recognizable base
 	// color fall back to lightmap-only. The lightmap sampler is pointed at the
-	// final accumulation buffer by _runBake once the bake parity is known.
+	// final accumulation buffer by _commitBakeView once the bake parity is known.
 	var orig = mesh.material;
 	if (!mesh.metadata) mesh.metadata = {};
 
@@ -1575,21 +1543,14 @@ function _bakeMesh(scene, mesh, lm) {
 		var liveMat = isModel ? _makeModelMaterial(mesh, orig, lm.liveLM)
 			: _makeLiveMaterial(mesh, orig, lm.liveLM);
 		mesh.material = liveMat;
-		var liveRes = { lm: lm, orig: orig, view: null, hasAlbedo: false,
-			live: true, liveMat: liveMat, model: isModel };
-		mesh.metadata.ovgal_bake = liveRes;
-		b.baked.push(Object.assign({ mesh: mesh }, liveRes));
+		b.baked.push({ mesh: mesh, lm: lm, orig: orig, view: null, hasAlbedo: false,
+			live: true, liveMat: liveMat, model: isModel });
 		return;
 	}
 
 	var view = _makeDisplayView(mesh, orig, lm, buffers[0]);
 	var albedo = view.ovgalHasAlbedo;
 	mesh.material = view;
-
-	// Remember this mesh's bake resources so a room re-entry reuses them (see the
-	// reuse guard at the top of this function) instead of leaking new ones.
-	if (!mesh.metadata) mesh.metadata = {};
-	mesh.metadata.ovgal_bake = { lm: lm, orig: orig, view: view, hasAlbedo: !!albedo };
 
 	b.baked.push({ mesh: mesh, lm: lm, orig: orig, view: view, hasAlbedo: !!albedo });
 }
@@ -1623,14 +1584,11 @@ function _makeDisplayView(mesh, orig, lm, lightTex) {
 
 // Bind the per-light-invariant uniforms shared by every mesh's bake. Returns
 // false when there's nothing to bake (no lights / no passes), so callers can
-// skip the mesh loop. Split out from _runBake so the startup path can pace the
-// per-mesh work across frames (see setupLightmapBake) while slider re-bakes stay
-// synchronous.
+// skip the mesh loop.
 function _runBakeSetup() {
 	var b = _ovgal_bake;
 	var m = b.material;
 	if (b.count === 0) return false;
-	_restoreBakeScratch();
 	b.giParity = 0;
 
 	// Shared (per-light-invariant) uniforms. bakeGlobals.z (intensity) is re-set
@@ -1641,7 +1599,7 @@ function _runBakeSetup() {
 	m.setVector4("bakeAmbient", new BABYLON.Vector4(iUp * b.ambient, iDown * b.ambient, 0, 0));
 
 	// Occupancy grid for the out-of-frustum voxel-shadow fallback (built by
-	// _buildAOGrid before the first _runBake; aoParams.z gates the shader path).
+	// _buildAOGrid before the bake; aoParams.z gates the shader path).
 	// The march is only reachable for a splash whose shadow frustum (2*outer +
 	// margin) hits BAKE_SHADOW_FOV_CAP: rect faces and the sun ortho map cover
 	// everything they light. Gating it off otherwise skips ~1.3 s of dead
@@ -1674,18 +1632,18 @@ function _bindBakePass(k) {
 	var ps = b.passes[k];
 	var lk = b.lights[ps.light];
 	var lp = lk.pos, ld = lk.dir;
-	// Per-light cone from the GLB when authored, else the global sliders.
+	// Per-light cone from the GLB when authored, else BAKE_DEFAULTS.
 	// smoothstep(cosOuter, cosInner, ang) needs cosInner > cosOuter (inner
-	// angle narrower than outer); clamp so a wide slider inner can't invert
+	// angle narrower than outer); clamp so the default inner can't invert
 	// a narrow GLB cone.
 	var cosOuter = (typeof lk.cosOuter === 'number') ? lk.cosOuter : b.cosOuter;
 	var cosInner = (typeof lk.cosInner === 'number') ? lk.cosInner : b.cosInner;
 	if (cosInner <= cosOuter) cosInner = Math.min(1.0, cosOuter + 0.02);
 	// Per-light intensity (_I<value>) and reach (_R<value>) from the GLB name
-	// when authored, else the global sliders. A sun (name prefix sun_) ignores
+	// when authored, else BAKE_DEFAULTS. A sun (name prefix sun_) ignores
 	// reach + cone and lights with parallel rays; bakeGlobals.x carries the flag.
 	// Rect sub-lights carry scale = 1/samples so the panel's samples sum to
-	// one light; the multiply keeps the slider (b.intensity) live across rebakes.
+	// one light.
 	var inten = ((typeof lk.intensity === 'number') ? lk.intensity : b.intensity) * (lk.scale || 1.0);
 	var reach = (typeof lk.reach === 'number') ? lk.reach : b.maxDist;
 	m.setVector4("bakeGlobals", new BABYLON.Vector4(lk.sun ? 1.0 : 0.0, 0.0, inten, reach));
@@ -1710,8 +1668,7 @@ function _renderBakePassForLightmap(lm, k) {
 }
 
 // Point a mesh's display view at whichever buffer holds the final accumulation
-// (ping-pong end depends on the pass count's parity). The buffer object is stable
-// across rebakes — only its contents change — so freezing still shows live re-bakes.
+// (ping-pong end depends on the pass count's parity).
 // Index of the buffer holding the final result: the accumulation's last write,
 // flipped once more when the GI pass wrote its output into the other half.
 function _bakeFinalIdx() {
@@ -1737,10 +1694,9 @@ function _commitBakeView(it) {
 
 // Release the bake's scratch memory once every view is committed. Only the
 // surviving ping-pong half is sampled from here on, and the pooled depth target is
-// bake-only, so both are dead weight until a re-bake rebuilds them. Worth ~88 MB of
+// bake-only, so both are dead weight once the bake is done. Worth ~88 MB of
 // half-float RTT on a large gallery — enough to decide whether iOS Safari keeps the
-// tab. The AO buffers are deliberately KEPT: only setupLightmapBake runs _runAO, so
-// a slider re-bake reuses their contents and freeing them would bake flat ambient.
+// tab.
 function _freeBakeScratch() {
 	var b = _ovgal_bake;
 	if (!b || !b.lightmaps || !b.lightmaps.length) return;
@@ -1751,50 +1707,6 @@ function _freeBakeScratch() {
 		lm.buffers[drop] = null;
 	});
 	_disposeShadowPool();
-}
-
-// Rebuild whichever ping-pong half _freeBakeScratch dropped. Called before every
-// bake, so a slider re-bake — or a room re-entry reusing the cached buffers off
-// mesh.metadata — always starts with both halves live. The restored buffer is
-// always written before it is read: pass 0 renders into buffers[1] and only reads
-// buffers[0], which a restore leaves cleared exactly as a fresh allocation would.
-function _restoreBakeScratch() {
-	var b = _ovgal_bake;
-	if (!b || !b.lightmaps) return;
-	b.lightmaps.forEach(function (lm) {
-		if (!lm.buffers[0]) lm.buffers[0] = _makeBakeBuf(lm, "A");
-		if (!lm.buffers[1]) lm.buffers[1] = _makeBakeBuf(lm, "B");
-	});
-}
-
-// Imperative bake driver — synchronous, one shot over every mesh. The startup
-// bake paces the same work across frames instead; see setupLightmapBake.
-// Light-outer, mesh-inner, mirroring the paced loop: each pass binds once and is
-// consumed by every mesh before the next overwrites the shared depth target.
-function _runBake() {
-	if (!_runBakeSetup()) return;
-	var baked = _ovgal_bake.baked;
-	var list = _ovgal_bake.lightmaps;
-	var P = _ovgal_bake.passes.length;
-	// The display materials are frozen after each bake (static uniforms, zero
-	// per-frame rebind). Unfreeze to re-point their lightmap samplers; _commitBakeView
-	// refreezes each one below.
-	baked.forEach(function (it) { if (it.view) it.view.unfreeze(); });
-	for (var k = 0; k < P; k++) {
-		_bindBakePass(k);
-		for (var j = 0; j < list.length; j++) _renderBakePassForLightmap(list[j], k);
-	}
-	if (_giReady()) {
-		_giBegin();
-		for (var bounce = 0; bounce < GI_MODE; bounce++) {
-			_giPointViews(bounce);
-			for (var n = 0; n < _ovgal_bake.gi.valid.length; n++) _giCaptureProbe(n);
-			_giApply();
-		}
-		_giEnd();
-	}
-	baked.forEach(_commitBakeView);
-	_freeBakeScratch();
 }
 
 // ---------------------------------------------------------------------------
@@ -2501,8 +2413,8 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 		var called = false;
 		return function () { if (!called && typeof onComplete === 'function') { called = true; onComplete(); } };
 	})();
-	// 0..100 progress for the "Setting up lights" bar. No-op when unwired (slider
-	// re-bakes, tests). Callers set the bar, we yield a frame so it actually paints
+	// 0..100 progress for the "Setting up lights" bar. No-op when unwired.
+	// Callers set the bar, we yield a frame so it actually paints
 	// before the next (main-thread-blocking) phase runs.
 	function report(pct) { if (typeof onProgress === 'function') onProgress(pct); }
 
@@ -2581,8 +2493,7 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 	// Render the per-light depth maps, then commit the accumulation. Deferred one
 	// frame so the engine/camera are fully ready, and the two shader effects are
 	// force-compiled first — otherwise rtt.render() silently skips a mesh whose
-	// material effect isn't ready yet, leaving the buffers empty. Slider-driven
-	// re-bakes run later (effects already compiled), so they call _runBake direct.
+	// material effect isn't ready yet, leaving the buffers empty.
 	if (_ovgal_bake.baked.length > 0) {
 		// Yield until the browser has painted, so a progress update issued just before
 		// a main-thread-blocking phase is actually visible while that phase runs.
@@ -2614,8 +2525,8 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 				// Paced mode (loader visible — both first load and revisit) spreads the
 				// bake across frames so the "Setting up lights" bar animates. Each setup
 				// phase blocks the main thread, so bump the bar and let it paint
-				// (paintYield) BEFORE entering the phase. Unpaced mode (slider re-bakes)
-				// runs synchronously.
+				// (paintYield) BEFORE entering the phase. Without onProgress the
+				// bar updates are no-ops.
 				var paced = (typeof onProgress === 'function');
 				var engine = scene.getEngine();
 				var prof = null;
@@ -2644,7 +2555,7 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 				}
 				await step(82);
 
-				if (paced && _runBakeSetup()) {
+				if (_runBakeSetup()) {
 					// The bake cost is (meshes × light-passes), and a room can be heavy in
 					// either — a few big meshes with many lights, or many small meshes.
 					// Interleave passes across meshes and pace by ELAPSED TIME, so the bar
@@ -2706,9 +2617,6 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 					_ovgal_bake.baked.forEach(_commitBakeView);
 					_freeBakeScratch();
 					timer.mark("commit");
-				} else {
-					_runBake();
-					timer.mark("accumulate+commit");
 				}
 				timer.report("(" + _ovgal_bake.lightmaps.length + " lightmap(s) for "
 					+ _ovgal_bake.baked.length + " mesh(es) @ " + _lightmapSizeRange(_ovgal_bake.lightmaps)
