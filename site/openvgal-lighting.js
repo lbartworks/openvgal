@@ -463,6 +463,7 @@ var GI_MAX_PROBES_TOUCH = 384;
 var GI_CUBE = 16;             // capture cube face size (px)
 var GI_ATLAS_COLS = 64;       // probes per row in the position / SH atlases
 var GI_STRENGTH = 1.0;        // multiplier on the gathered bounce
+var GI_MIN_AREA = 1.0;        // m²: lightmaps smaller than this are skipped by probe capture
 var BAKE_AO_SS = 6;       // supersample: re-march the ray set rotated by N stratified angles, averaged
 var _bakeAoDirsCache = null;
 
@@ -2174,7 +2175,10 @@ function _giReady() {
 function _giBegin() {
 	var b = _ovgal_bake, gi = b.gi, g = b.aoGrid, m = b.giMat;
 	var rp = new BABYLON.ReflectionProbe("ovgalGIProbe", GI_CUBE, b.scene, false, true);
-	rp.cubeTexture.renderList = b.baked.map(function (it) { return it.mesh; });
+	// Small props (< GI_MIN_AREA m² of lightmap) are invisible at 16² faces but cost
+	// a draw per face per probe; leave them out of the capture.
+	rp.cubeTexture.renderList = b.baked.filter(function (it) { return it.lm.area >= GI_MIN_AREA; })
+		.map(function (it) { return it.mesh; });
 	rp.cubeTexture.clearColor = new BABYLON.Color4(0, 0, 0, 1);
 	gi.probe = rp;
 	m.setVector3("gridMin", new BABYLON.Vector3(g.min.x, g.min.y, g.min.z));
