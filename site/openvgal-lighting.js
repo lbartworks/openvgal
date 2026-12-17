@@ -756,7 +756,9 @@ function _ensureDisplayMaterial(scene) {
 		"void main(void){\n" +
 		"  vec3 lm = sampleLightmap(vUV2);\n" +
 		"  vec3 alb = hasAlbedo > 0.5 ? texture2D(albedoSampler, vUV).rgb : albedoColor;\n" +
-		"  gl_FragColor = vec4(alb * lm, 1.0);\n" +
+		// Dither by +-half an 8-bit level: soft dark gradients band on screen otherwise.
+		"  float dn = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;\n" +
+		"  gl_FragColor = vec4(alb * lm + dn / 255.0, 1.0);\n" +
 		"}\n";
 
 	// Template only — every mesh clones this and binds its own samplers.
@@ -1863,8 +1865,9 @@ function _ensureGIShaders(scene) {
 		"  vec2 gUV = vec2((tx * gridN.x + vc.x + 0.5) / gridTile.z, (ty * gridN.y + vc.y + 0.5) / gridTile.w);\n" +
 		"  return FETCH(aoGrid, gUV).r;\n" +
 		"}\n" +
-		// Same corner de-hug as the bake's voxelShadow: the escape offset keeps rays
-		// that start in a corner from false-hitting the adjacent surface.
+		// The escape offset keeps rays that start next to an adjacent surface from
+		// false-hitting it. A ray that starts inside that surface's one-voxel shell
+		// ignores the shell until it first reaches free space.
 		"float visible(vec3 P0, vec3 Q, vec3 esc){\n" +
 		"  float vs = giParams.y;\n" +
 		"  vec3 L = Q - P0;\n" +
@@ -1872,10 +1875,13 @@ function _ensureGIShaders(scene) {
 		"  vec3 d = L / max(dist, 1e-4);\n" +
 		"  vec3 off = (esc - d * dot(esc, d)) * (vs * 1.5);\n" +
 		"  float end = dist - vs;\n" +
+		"  bool inShell = sampleGrid(P0) > 0.5;\n" +
 		"  for (int s = 1; s <= 96; s++){\n" +
 		"    float t = vs * float(s);\n" +
 		"    if (t > end) break;\n" +
-		"    if (sampleGrid(P0 + d * t + off * (1.0 - t / end)) > 0.5) return 0.0;\n" +
+		"    bool hit = sampleGrid(P0 + d * t + off * (1.0 - t / end)) > 0.5;\n" +
+		"    if (hit && !inShell) return 0.0;\n" +
+		"    if (!hit) inShell = false;\n" +
 		"  }\n" +
 		"  return 1.0;\n" +
 		"}\n" +
@@ -1903,12 +1909,13 @@ function _ensureGIShaders(scene) {
 		"  vec3 N = normalize(vNormalW);\n" +
 		"  float vs = giParams.y;\n" +
 		"  vec2 e = vec2(vs, 0.0);\n" +
-		"  vec3 Ps = vPositionW;\n" +
+		"  vec3 P = vPositionW + N * vs * 1.5;\n" +
+		// Sampled at the lifted point: on the surface itself, its own shell fills the
+		// neighbours on both sides and the offset cancels to zero.
 		"  vec3 esc = vec3(\n" +
-		"    sampleGrid(Ps - e.xyy) - sampleGrid(Ps + e.xyy),\n" +
-		"    sampleGrid(Ps - e.yxy) - sampleGrid(Ps + e.yxy),\n" +
-		"    sampleGrid(Ps - e.yyx) - sampleGrid(Ps + e.yyx));\n" +
-		"  vec3 P = Ps + N * vs * 1.5;\n" +
+		"    sampleGrid(P - e.xyy) - sampleGrid(P + e.xyy),\n" +
+		"    sampleGrid(P - e.yxy) - sampleGrid(P + e.yxy),\n" +
+		"    sampleGrid(P - e.yyx) - sampleGrid(P + e.yyx));\n" +
 		"  vec3 g = (P - probeMin) / probeN.w;\n" +
 		"  vec3 base = clamp(floor(g), vec3(0.0), probeN.xyz - 2.0);\n" +
 		"  vec3 f = clamp(g - base, 0.0, 1.0);\n" +
