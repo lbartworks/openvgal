@@ -1733,8 +1733,34 @@ function _giPlaceProbes() {
 		var tx = iz % tilesX, ty = (iz - tx) / tilesX;
 		return data[(ty * Ny + iy) * texW + (tx * Nx + ix)] !== 0;
 	}
+	// Air pockets sealed inside walls read dark; a receiver whose lifted point is
+	// buried in a wall voxel sees through that wall, so pocket probes bleed in as
+	// hard-edged dark bands. Keep only the largest connected air space.
+	var NN = Nx * Ny * Nz, comp = new Int32Array(NN), queue = new Int32Array(NN);
+	var mainComp = 0, mainSize = 0, nComp = 0;
+	for (var seed = 0; seed < NN; seed++) {
+		if (comp[seed]) continue;
+		var s0x = seed % Nx, s0r = (seed - s0x) / Nx, s0y = s0r % Ny, s0z = (s0r - s0y) / Ny;
+		if (solid(s0x, s0y, s0z)) continue;
+		nComp++;
+		var head = 0, tail = 0;
+		queue[tail++] = seed; comp[seed] = nComp;
+		while (head < tail) {
+			var q = queue[head++], qx = q % Nx, qr = (q - qx) / Nx, qy = qr % Ny, qz = (qr - qy) / Ny;
+			for (var nb = 0; nb < 6; nb++) {
+				var nx = qx + (nb === 0) - (nb === 1), ny = qy + (nb === 2) - (nb === 3),
+					nz = qz + (nb === 4) - (nb === 5);
+				if (solid(nx, ny, nz)) continue;
+				var ni = nx + Nx * (ny + Ny * nz);
+				if (comp[ni]) continue;
+				comp[ni] = nComp; queue[tail++] = ni;
+			}
+		}
+		if (tail > mainSize) { mainSize = tail; mainComp = nComp; }
+	}
 	function free(ix, iy, iz) {
-		return !solid(ix, iy, iz) && !solid(ix + 1, iy, iz) && !solid(ix - 1, iy, iz)
+		return !solid(ix, iy, iz) && comp[ix + Nx * (iy + Ny * iz)] === mainComp
+			&& !solid(ix + 1, iy, iz) && !solid(ix - 1, iy, iz)
 			&& !solid(ix, iy + 1, iz) && !solid(ix, iy - 1, iz)
 			&& !solid(ix, iy, iz + 1) && !solid(ix, iy, iz - 1);
 	}
