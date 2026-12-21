@@ -12,7 +12,7 @@ var _ovgal_lights = {
 // still override intensity/innerDeg/outerDeg/color at bake time (see _bindBakePass);
 // these are the fallback used when nothing is authored.
 var BAKE_DEFAULTS = {
-	intensity: 0.65,     // spot brightness multiplier
+	intensity: 0.8,      // spot brightness multiplier
 	maxDist: 12.0,       // light reach in meters
 	innerDeg: 12.0,      // cone inner angle (full brightness)
 	outerDeg: 48.5,      // cone outer angle (falloff to zero)
@@ -131,6 +131,7 @@ function resetLightmapBakeCache() {
 		}
 		if (b.glowBoost) b.glowBoost.dispose();
 		_giDispose();
+		_bakeBVHDispose();
 		if (b.giMat) b.giMat.dispose();
 	}
 	_ovgal_bake = null;
@@ -461,6 +462,11 @@ var GI_MAX_PROBES_TOUCH = 384;
 var GI_CUBE = 16;             // capture cube face size (px)
 var GI_ATLAS_COLS = 64;       // probes per row in the position / SH atlases
 var GI_STRENGTH = 1.0;        // multiplier on the gathered bounce
+var GI_BVH_MAX_VISITS = 1024; // node visits per ray (worst template measured: ~400); past it the ray counts as clear
+var BAKE_PUSH_OUT = "0.1";  // m: how far behind a neighbouring surface a seam texel may sit and still be moved out
+var GI_BVH_TEX_W = 1024;      // row width of the BVH node / triangle textures
+var GI_TILE = 128;            // GI apply tile (texels): ~40 ms worst measured on an integrated GPU
+var GI_FRAME_MS = 60;         // GPU work per frame during GI apply before yielding a paint
 var GI_MIN_AREA = 1.0;        // m²: lightmaps smaller than this are skipped by probe capture
 var BAKE_AO_SS = 6;       // supersample: re-march the ray set rotated by N stratified angles, averaged
 var _bakeAoDirsCache = null;
@@ -944,15 +950,19 @@ function _ensureDepthMaterial(scene) {
 // atlas in a single 2D texture) and writes ambient occlusion = 1 - blocked fraction.
 // One pass per mesh, no ping-pong: the result is AO in .r (and 1 in .g so the main
 // bake's existing ao = .r/.g read keeps working).
+// The BVH variant (ovgalAOBVH) casts the same rays against the exact triangles: the
+// voxel march's 0.3 m staircase streaked curved walls. The voxel one stays as the
+// fallback when the BVH can't be built (no float textures, over the size limit).
 function _ensureAOMaterials(scene) {
 	if (_ovgal_bake.aoMat) return;
 
-	BABYLON.Effect.ShadersStore["ovgalAOFragmentShader"] =
+	var head =
 		"precision highp float;\n" +
 		"varying vec3 vPositionW;\n" +
 		"varying vec3 vNormalW;\n" +
 		"uniform vec3 aoDirs[" + BAKE_AO_DIRS + "];\n" + // hemisphere sample rays (sphere set)
-		"uniform vec4 aoParams;\n" +   // x=radius(m), y=normalOffset(m), z=voxelSize(m), w=stepLen(m)
+		"uniform vec4 aoParams;\n";    // x=radius(m), y=normalOffset(m), z=voxelSize(m), w=stepLen(m)
+	BABYLON.Effect.ShadersStore["ovgalAOFragmentShader"] = head +
 		"uniform vec3 gridMin;\n" +    // world-space corner of the occupancy grid
 		"uniform vec4 gridN;\n" +      // xyz = voxel counts per axis
 		"uniform vec4 gridTile;\n" +   // x=tilesX, y=tilesY, z=texW, w=texH (Z-slice atlas layout)
@@ -968,47 +978,23 @@ function _ensureAOMaterials(scene) {
 		"  float py = ty * gridN.y + vc.y + 0.5;\n" +
 		"  return texture2D(aoGrid, vec2(px / gridTile.z, py / gridTile.w)).r;\n" +
 		"}\n" +
-		// Per-texel base angle: any banding left after the supersample averages then
-		// decorrelates between neighbours (faint noise instead of coherent rings).
-		"float hash12(vec2 p){\n" +
-		"  vec3 p3 = fract(vec3(p.xyx) * 0.1031);\n" +
-		"  p3 += dot(p3, p3.yzx + 33.33);\n" +
-		"  return fract((p3.x + p3.y) * p3.z);\n" +
-		"}\n" +
-		"void main(void){\n" +
-		"  vec3 N = normalize(vNormalW);\n" +
-		"  vec3 P0 = vPositionW + N * aoParams.y;\n" +   // lift off surface to skip its own voxel
-		"  float base = hash12(gl_FragCoord.xy) * 6.2831853;\n" +
-		"  float aoSum = 0.0;\n" +
-		// Supersample (ssao's per-sample-rotation trick, baked): re-march the SAME
-		// hemisphere set rotated about N by BAKE_AO_SS stratified angles, then average.
-		// Rotation preserves dot(N,d), so weights and contact behaviour are identical;
-		// it only sweeps each ray's azimuth, so the voxel/direction quantization that
-		// bands at large radius lands somewhere different per rotation and averages
-		// into a smooth gradient. The march itself is untouched.
-		"  for (int j = 0; j < " + BAKE_AO_SS + "; j++){\n" +
-		"    float ang = base + 6.2831853 * float(j) / float(" + BAKE_AO_SS + ");\n" +
-		"    float ca = cos(ang); float sa = sin(ang);\n" +
-		"    float occ = 0.0;\n" +
-		"    float sw = 0.0;\n" +
-		"    for (int i = 0; i < " + BAKE_AO_DIRS + "; i++){\n" +
-		"      vec3 d0 = aoDirs[i];\n" +
-		"      float w = dot(N, d0);\n" +
-		"      if (w > 0.0){\n" +                         // only the surface's own hemisphere
-		"        sw += w;\n" +
-		"        vec3 d = d0 * ca + cross(N, d0) * sa + N * w * (1.0 - ca);\n" +  // Rodrigues rot about N
-		"        for (int s = 1; s <= " + BAKE_AO_STEPS + "; s++){\n" +
-		"          float t = aoParams.w * float(s);\n" +
-		"          if (t > aoParams.x) break;\n" +        // past the AO radius -> open
-		"          if (sampleGrid(P0 + d * t) > 0.5){ occ += w; break; }\n" +  // blocked
-		"        }\n" +
-		"      }\n" +
-		"    }\n" +
-		"    aoSum += (sw > 0.0) ? clamp(1.0 - occ / sw, 0.0, 1.0) : 1.0;\n" +
+		// P0 is lifted off the surface to skip its own voxel.
+		"float aoBlocked(vec3 P0, vec3 d){\n" +
+		"  for (int s = 1; s <= " + BAKE_AO_STEPS + "; s++){\n" +
+		"    float t = aoParams.w * float(s);\n" +
+		"    if (t > aoParams.x) break;\n" +        // past the AO radius -> open
+		"    if (sampleGrid(P0 + d * t) > 0.5) return 1.0;\n" +
 		"  }\n" +
-		"  float ao = aoSum / float(" + BAKE_AO_SS + ");\n" +
-		"  gl_FragColor = vec4(ao, 1.0, 0.0, 1.0);\n" +
-		"}\n";
+		"  return 0.0;\n" +
+		"}\n" +
+		"vec3 aoOrigin(vec3 P, vec3 N){ return P; }\n" +
+		_aoMainGLSL();
+
+	var bvh = _bvhGLSL(scene.getEngine());
+	BABYLON.Effect.ShadersStore["ovgalAOBVHFragmentShader"] = bvh.header + head + bvh.funcs +
+		"float aoBlocked(vec3 P0, vec3 d){ return traceBVH(P0, d, aoParams.x, 0.0); }\n" +
+		"vec3 aoOrigin(vec3 P, vec3 N){ return pushOut(P, N); }\n" +
+		_aoMainGLSL();
 
 	var amat = new BABYLON.ShaderMaterial("ovgalAO", scene,
 		{ vertex: "ovgalBake", fragment: "ovgalAO" },
@@ -1020,6 +1006,57 @@ function _ensureAOMaterials(scene) {
 	// Texture-space winding is arbitrary, so never cull or we drop texels.
 	amat.backFaceCulling = false;
 	_ovgal_bake.aoMat = amat;
+
+	var bmat = new BABYLON.ShaderMaterial("ovgalAOBVH", scene,
+		{ vertex: "ovgalBake", fragment: "ovgalAOBVH" },
+		{
+			attributes: ["position", "normal", "uv2"],
+			uniforms: ["world", "aoDirs", "aoParams", "bvhInfo"],
+			samplers: ["bvhNodes", "bvhTris"]
+		});
+	bmat.backFaceCulling = false;
+	_ovgal_bake.aoBVHMat = bmat;
+}
+
+function _aoMainGLSL() {
+	return (
+		// Per-texel base angle: any banding left after the supersample averages then
+		// decorrelates between neighbours (faint noise instead of coherent rings).
+		"float hash12(vec2 p){\n" +
+		"  vec3 p3 = fract(vec3(p.xyx) * 0.1031);\n" +
+		"  p3 += dot(p3, p3.yzx + 33.33);\n" +
+		"  return fract((p3.x + p3.y) * p3.z);\n" +
+		"}\n" +
+		"void main(void){\n" +
+		"  vec3 N = normalize(vNormalW);\n" +
+		"  vec3 P0 = aoOrigin(vPositionW + N * aoParams.y, N);\n" +
+		"  float base = hash12(gl_FragCoord.xy) * 6.2831853;\n" +
+		"  float aoSum = 0.0;\n" +
+		// Supersample (ssao's per-sample-rotation trick, baked): re-march the SAME
+		// hemisphere set rotated about N by BAKE_AO_SS stratified angles, then average.
+		// Rotation preserves dot(N,d), so weights and contact behaviour are identical;
+		// it only sweeps each ray's azimuth, so the voxel/direction quantization that
+		// bands at large radius lands somewhere different per rotation and averages
+		// into a smooth gradient. The occlusion test itself is untouched.
+		"  for (int j = 0; j < " + BAKE_AO_SS + "; j++){\n" +
+		"    float ang = base + 6.2831853 * float(j) / float(" + BAKE_AO_SS + ");\n" +
+		"    float ca = cos(ang); float sa = sin(ang);\n" +
+		"    float occ = 0.0;\n" +
+		"    float sw = 0.0;\n" +
+		"    for (int i = 0; i < " + BAKE_AO_DIRS + "; i++){\n" +
+		"      vec3 d0 = aoDirs[i];\n" +
+		"      float w = dot(N, d0);\n" +
+		"      if (w > 0.0){\n" +                         // only the surface's own hemisphere
+		"        sw += w;\n" +
+		"        vec3 d = d0 * ca + cross(N, d0) * sa + N * w * (1.0 - ca);\n" +  // Rodrigues rot about N
+		"        occ += w * aoBlocked(P0, d);\n" +
+		"      }\n" +
+		"    }\n" +
+		"    aoSum += (sw > 0.0) ? clamp(1.0 - occ / sw, 0.0, 1.0) : 1.0;\n" +
+		"  }\n" +
+		"  float ao = aoSum / float(" + BAKE_AO_SS + ");\n" +
+		"  gl_FragColor = vec4(ao, 1.0, 0.0, 1.0);\n" +
+		"}\n");
 }
 
 // Studio-lit objects skip the lightmap bake but stay occluders (they cast baked
@@ -1300,6 +1337,7 @@ function _buildShadowMaps(scene) {
 function _buildAOGrid(scene) {
 	var b = _ovgal_bake;
 	if (b.aoGridTex) { b.aoGridTex.dispose(); b.aoGridTex = null; }
+	_bakeBVHDispose();
 
 	// Plaques are excluded here so they never occlude ambient (see _isBakeOccluder).
 	var casters = scene.meshes.filter(_isBakeOccluder);
@@ -1392,26 +1430,67 @@ function _buildAOGrid(scene) {
 	};
 }
 
-// Run the AO pass: one render per mesh, ray-marching the occupancy grid into its
-// AO buffer (.r = ambient occlusion). Radius/offset are runtime params; the grid itself is geometry-only and never rebuilt here.
-function _runAO() {
+// Run the AO pass into each lightmap's AO buffer (.r = ambient occlusion): rays
+// against the room BVH (built here, geometry-only, shared with GI), or the voxel
+// march when the BVH is unavailable. Rendered in scissored GI_TILE² tiles, each
+// waited on, yielding after ~GI_FRAME_MS, so no single submit nears the driver's
+// reset limit on an integrated GPU.
+async function _runAO(engine, yieldFn) {
 	var b = _ovgal_bake;
-	var m = b.aoMat;
 	if (!b.aoGrid || b.lightmaps.length === 0) return;
 	var g = b.aoGrid;
+	if (b.bvh === undefined) {
+		b.bvh = engine.getCaps().textureFloat ? _bakeBuildBVH(b.scene) : null;
+		if (!b.bvh) console.warn("AO: no BVH (float textures / size limit) — voxel march");
+	}
 
+	var m;
 	var dirs = _bakeAODirs();
 	var flat = [];
 	for (var i = 0; i < dirs.length; i++) flat.push(dirs[i].x, dirs[i].y, dirs[i].z);
+	if (b.bvh) {
+		m = b.aoBVHMat;
+		m.setVector4("bvhInfo", b.bvh.info);
+		m.setTexture("bvhNodes", b.bvh.nodeTex);
+		m.setTexture("bvhTris", b.bvh.triTex);
+		// Exact triangles: a 1 cm lift clears the texel's own surface.
+		m.setVector4("aoParams", new BABYLON.Vector4(b.aoRadius, 0.01, 0, 0));
+	} else {
+		m = b.aoMat;
+		m.setVector3("gridMin", new BABYLON.Vector3(g.min.x, g.min.y, g.min.z));
+		m.setVector4("gridN", new BABYLON.Vector4(g.Nx, g.Ny, g.Nz, 0));
+		m.setVector4("gridTile", new BABYLON.Vector4(g.tilesX, g.tilesY, g.texW, g.texH));
+		m.setTexture("aoGrid", b.aoGridTex);
+		// stepLen = one voxel per march step (radius caps how many actually run).
+		m.setVector4("aoParams", new BABYLON.Vector4(b.aoRadius, b.aoBias, g.vs, g.vs));
+	}
 	m.setArray3("aoDirs", flat);
-	m.setVector3("gridMin", new BABYLON.Vector3(g.min.x, g.min.y, g.min.z));
-	m.setVector4("gridN", new BABYLON.Vector4(g.Nx, g.Ny, g.Nz, 0));
-	m.setVector4("gridTile", new BABYLON.Vector4(g.tilesX, g.tilesY, g.texW, g.texH));
-	m.setTexture("aoGrid", b.aoGridTex);
-	// stepLen = one voxel per march step (radius caps how many actually run).
-	m.setVector4("aoParams", new BABYLON.Vector4(b.aoRadius, b.aoBias, g.vs, g.vs));
 
-	b.lightmaps.forEach(function (lm) { lm.aoBuffer.render(); });
+	var t0 = performance.now();
+	for (var k = 0; k < b.lightmaps.length; k++) {
+		var buf = b.lightmaps[k].aoBuffer, size = buf.getSize();
+		buf.renderList.forEach(function (mesh) { buf.setMaterialForRendering(mesh, m); });
+		for (var y = 0; y < size.height; y += GI_TILE) {
+			for (var x = 0; x < size.width; x += GI_TILE) {
+				engine.enableScissor(x, y, Math.min(GI_TILE, size.width - x), Math.min(GI_TILE, size.height - y));
+				buf.render();
+				engine.disableScissor();
+				_bakeGpuSync(engine);
+				if (performance.now() - t0 > GI_FRAME_MS) {
+					await yieldFn();
+					t0 = performance.now();
+				}
+			}
+		}
+	}
+}
+
+function _bakeBVHDispose() {
+	var b = _ovgal_bake;
+	if (!b || !b.bvh) { if (b) b.bvh = undefined; return; }
+	b.bvh.nodeTex.dispose();
+	b.bvh.triTex.dispose();
+	b.bvh = undefined;
 }
 
 // One half-float ping-pong accumulation target for a lightmap.
@@ -1855,77 +1934,153 @@ function _giPlaceProbes() {
 		valid: valid, nActive: active.length };
 }
 
-function _ensureGIShaders(scene) {
-	var S = BABYLON.Effect.ShadersStore;
-	if (S.ovgalGIFragmentShader) return;
-	var eng = scene.getEngine();
+// BVH ray tracing GLSL, shared by the AO and GI shaders. header goes first in the
+// shader (extension + FETCH macro); funcs after the precision line.
+function _bvhGLSL(eng) {
 	var lodOK = eng.webGLVersion > 1 || !!eng.getCaps().textureLOD;
 	var lodHeader = (lodOK && eng.webGLVersion < 2) ? "#extension GL_EXT_shader_texture_lod : enable\n" : "";
 	var fetch = lodOK ? "#define FETCH(s, uv) texture2DLodEXT(s, uv, 0.0)\n" : "#define FETCH(s, uv) texture2D(s, uv)\n";
+	var funcs =
+		"uniform sampler2D bvhNodes;\n" +  // 2 texels per node: (min, miss), (max, leaf)
+		"uniform sampler2D bvhTris;\n" +   // 4 texels per triangle: v0, e1, e2, front normal
+		"uniform vec4 bvhInfo;\n" +        // x = node count, y = node rows, z = triangle rows, w = row width
+		"vec4 nodeTexel(float i){\n" +
+		"  float row = floor(i / bvhInfo.w);\n" +
+		"  return FETCH(bvhNodes, vec2((i - row * bvhInfo.w + 0.5) / bvhInfo.w, (row + 0.5) / bvhInfo.y));\n" +
+		"}\n" +
+		"vec4 triTexel(float i){\n" +
+		"  float row = floor(i / bvhInfo.w);\n" +
+		"  return FETCH(bvhTris, vec2((i - row * bvhInfo.w + 0.5) / bvhInfo.w, (row + 0.5) / bvhInfo.z));\n" +
+		"}\n" +
+		// Ray/box entry distance, or -1 if the box is missed within tmax.
+		"float rayBox(vec3 o, vec3 inv, vec3 mn, vec3 mx, float tmax){\n" +
+		"  vec3 t0 = (mn - o) * inv, t1 = (mx - o) * inv;\n" +
+		"  vec3 lo = min(t0, t1), hi = max(t0, t1);\n" +
+		"  float a = max(max(lo.x, lo.y), max(lo.z, 0.0));\n" +
+		"  float b = min(min(hi.x, hi.y), min(hi.z, tmax));\n" +
+		"  return a <= b ? a : -1.0;\n" +
+		"}\n" +
+		// Moller-Trumbore, both sides: hit distance in (1e-4, tmax), or -1.
+		"float triHit(vec3 o, vec3 d, float ti, float tmax){\n" +
+		"  vec3 v0 = triTexel(ti * 4.0).xyz, e1 = triTexel(ti * 4.0 + 1.0).xyz, e2 = triTexel(ti * 4.0 + 2.0).xyz;\n" +
+		"  vec3 p = cross(d, e2);\n" +
+		"  float det = dot(e1, p);\n" +
+		"  if (abs(det) < 1e-12) return -1.0;\n" +
+		"  float id = 1.0 / det;\n" +
+		"  vec3 s = o - v0;\n" +
+		"  float u = dot(s, p) * id;\n" +
+		"  if (u < 0.0 || u > 1.0) return -1.0;\n" +
+		"  vec3 q = cross(s, e1);\n" +
+		"  float v = dot(d, q) * id;\n" +
+		"  if (v < 0.0 || u + v > 1.0) return -1.0;\n" +
+		"  float t = dot(e2, q) * id;\n" +
+		"  return (t > 1e-4 && t < tmax) ? t : -1.0;\n" +
+		"}\n" +
+		"vec3 invDir(vec3 d){\n" +
+		"  return vec3(d.x >= 0.0 ? 1.0 : -1.0, d.y >= 0.0 ? 1.0 : -1.0, d.z >= 0.0 ? 1.0 : -1.0) / max(abs(d), vec3(1e-8));\n" +
+		"}\n" +
+		// Stackless walk: nodes are in depth-first order, so a node's first child is the
+		// next node and 'miss' skips its whole subtree. Mode 0: any hit -> 1.0, none -> 0.0.
+		// Mode 1: closest hit -> dot(d, front normal) (> 0: a back face), none -> 0.0.
+		"vec2 hitBVH(vec3 o, vec3 d, float tmax, float mode){\n" +
+		"  vec3 inv = invDir(d);\n" +
+		"  float i = 0.0, best = tmax, bestTri = -1.0;\n" +
+		"  for (int it = 0; it < " + GI_BVH_MAX_VISITS + "; it++){\n" +
+		"    if (i >= bvhInfo.x) break;\n" +
+		"    vec4 A = nodeTexel(i * 2.0), B = nodeTexel(i * 2.0 + 1.0);\n" +
+		"    if (rayBox(o, inv, A.xyz, B.xyz, best) < 0.0){ i = A.w; continue; }\n" +
+		"    if (B.w < 0.0){ i += 1.0; continue; }\n" +
+		"    float st = floor(B.w / 8.0), cnt = B.w - st * 8.0;\n" +
+		"    for (int j = 0; j < 4; j++){\n" +
+		"      if (float(j) >= cnt) break;\n" +
+		"      float t = triHit(o, d, st + float(j), best);\n" +
+		"      if (t > 0.0){\n" +
+		"        if (mode < 0.5) return vec2(1.0, t);\n" +
+		"        best = t; bestTri = st + float(j);\n" +
+		"      }\n" +
+		"    }\n" +
+		"    i = A.w;\n" +
+		"  }\n" +
+		"  if (mode < 0.5 || bestTri < 0.0) return vec2(0.0, best);\n" +
+		"  return vec2(dot(d, triTexel(bestTri * 4.0 + 3.0).xyz), best);\n" +
+		"}\n" +
+		"float traceBVH(vec3 o, vec3 d, float tmax, float mode){ return hitBVH(o, d, tmax, mode).x; }\n" +
+		// A texel on a seam (wall/wall, wall/floor) can sit just behind the neighbouring
+		// surface: its rays all start inside it. Short rays along the surface find that
+		// surface's back face; move the point just past the nearest one.
+		"vec3 pushOut(vec3 P, vec3 N){\n" +
+		"  vec3 t1 = normalize(cross(N, abs(N.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));\n" +
+		"  vec3 t2 = cross(N, t1);\n" +
+		"  float bt = " + BAKE_PUSH_OUT + ";\n" +
+		"  vec3 bd = vec3(0.0);\n" +
+		"  for (int r = 0; r < 8; r++){\n" +
+		"    float az = float(r) * 0.785398;\n" +
+		"    vec3 d = t1 * cos(az) + t2 * sin(az);\n" +
+		"    vec2 h = hitBVH(P, d, bt, 1.0);\n" +
+		"    if (h.x > 0.0 && h.y < bt){ bt = h.y; bd = d; }\n" +
+		"  }\n" +
+		"  return P + bd * (bt + 0.01);\n" +
+		"}\n";
+	return { header: lodHeader + fetch, funcs: funcs };
+}
+
+function _ensureGIShaders(scene) {
+	var S = BABYLON.Effect.ShadersStore;
+	if (S.ovgalGIFragmentShader) return;
+	var bvh = _bvhGLSL(scene.getEngine());
 
 	// Apply pass, on the bake's lightmap-space vertex shader.
 	S.ovgalGIFragmentShader =
-		lodHeader + fetch +
+		bvh.header +
 		"precision highp float;\n" +
 		"varying vec3 vPositionW;\n" +
 		"varying vec3 vNormalW;\n" +
 		"varying vec2 vUV2;\n" +
 		"uniform sampler2D prevTex;\n" +   // direct bake (+ ambient)
-		"uniform sampler2D aoGrid;\n" +
 		"uniform sampler2D shTex;\n" +     // 4 texels per probe: pre-scaled L1 SH (E/pi)
 		"uniform sampler2D probePos;\n" +  // xyz = probe position, w = valid
 		"uniform sampler2D aoSampler;\n" + // this lightmap's baked AO (.r = AO, .g = 1)
-		"uniform vec3 gridMin;\n" +
-		"uniform vec4 gridN;\n" +
-		"uniform vec4 gridTile;\n" +
 		"uniform vec4 giParams;\n" +       // x = strength, y = voxel size, z = AO strength, w = 1: indirect only (debug)
 		"uniform vec3 probeMin;\n" +
 		"uniform vec4 probeN;\n" +         // xyz = lattice counts, w = spacing
 		"uniform vec4 probeTex;\n" +       // x = atlas cols, y = rows, z = SH atlas width, w = SH atlas height
-		"float sampleGrid(vec3 P){\n" +
-		"  vec3 vc = floor((P - gridMin) / giParams.y);\n" +
-		"  if (vc.x < 0.0 || vc.y < 0.0 || vc.z < 0.0 ||\n" +
-		"      vc.x >= gridN.x || vc.y >= gridN.y || vc.z >= gridN.z) return 0.0;\n" +
-		"  float tx = mod(vc.z, gridTile.x);\n" +
-		"  float ty = floor(vc.z / gridTile.x);\n" +
-		"  vec2 gUV = vec2((tx * gridN.x + vc.x + 0.5) / gridTile.z, (ty * gridN.y + vc.y + 0.5) / gridTile.w);\n" +
-		"  return FETCH(aoGrid, gUV).r;\n" +
-		"}\n" +
-		// The escape offset keeps rays that start next to an adjacent surface from
-		// false-hitting it. A ray that starts inside that surface's one-voxel shell
-		// ignores the shell until it first reaches free space.
-		"float visible(vec3 P0, vec3 Q, vec3 esc){\n" +
-		"  float vs = giParams.y;\n" +
-		"  vec3 L = Q - P0;\n" +
-		"  float dist = length(L);\n" +
-		"  vec3 d = L / max(dist, 1e-4);\n" +
-		"  vec3 off = (esc - d * dot(esc, d)) * (vs * 1.5);\n" +
-		"  float end = dist - vs;\n" +
-		"  bool inShell = sampleGrid(P0) > 0.5;\n" +
-		"  for (int s = 1; s <= 96; s++){\n" +
-		"    float t = vs * float(s);\n" +
-		"    if (t > end) break;\n" +
-		"    bool hit = sampleGrid(P0 + d * t + off * (1.0 - t / end)) > 0.5;\n" +
-		"    if (hit && !inShell) return 0.0;\n" +
-		"    if (!hit) inShell = false;\n" +
-		"  }\n" +
-		"  return 1.0;\n" +
-		"}\n" +
-		// Fraction of 4 rays, aimed at points spread a quarter lattice step around the
-		// probe, that reach it. One all-or-nothing ray snaps at voxel edges: blocky
-		// shadows behind objects and hard seams where probes drop out.
-		"float softVisible(vec3 P0, vec3 Q, vec3 esc){\n" +
+		bvh.funcs +
+		// Fraction of nr rays (4: aimed at points spread a quarter lattice step around the
+		// probe; 1: at the probe) that reach it unblocked. Soft, so probes fade out at
+		// silhouettes instead of snapping.
+		"float softVisible(vec3 P0, vec3 Q, float nr){\n" +
 		"  vec3 d = normalize(Q - P0);\n" +
 		"  vec3 t1 = normalize(cross(d, abs(d.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));\n" +
 		"  vec3 t2 = cross(d, t1);\n" +
-		"  float a = 0.177 * probeN.w;\n" +   // 0.25 * S / sqrt(2) per axis
+		"  float a = nr > 1.5 ? 0.177 * probeN.w : 0.0;\n" +   // 0.25 * S / sqrt(2) per axis
 		"  float v = 0.0;\n" +
 		"  for (int r = 0; r < 4; r++){\n" +
 		"    float fr = float(r);\n" +
+		"    if (fr >= nr) break;\n" +
 		"    vec2 sg = vec2(mod(fr, 2.0), floor(fr / 2.0)) * 2.0 - 1.0;\n" +
-		"    v += visible(P0, Q + (t1 * sg.x + t2 * sg.y) * a, esc);\n" +
+		"    vec3 off = (t1 * sg.x + t2 * sg.y) * a;\n" +
+		// A jittered point behind a wall (probe just outside a curved wall, point
+		// inside the room) would let that probe leak in: it must be seen from the probe.
+		"    if (a > 0.0 && traceBVH(Q, off / (a * 1.41421), a * 1.41421, 0.0) > 0.0) continue;\n" +
+		"    vec3 L = Q + off - P0;\n" +
+		"    float dist = length(L);\n" +
+		"    v += 1.0 - traceBVH(P0, L / max(dist, 1e-4), dist, 0.0);\n" +
 		"  }\n" +
-		"  return v * 0.25;\n" +
+		"  return v / nr;\n" +
+		"}\n" +
+		// A texel whose hemisphere mostly sees back faces is inside geometry (outer wall
+		// faces, floor under a wall, the back of a panel): nothing there to light.
+		"bool insideGeometry(vec3 P0, vec3 N){\n" +
+		"  vec3 t1 = normalize(cross(N, abs(N.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));\n" +
+		"  vec3 t2 = cross(N, t1);\n" +
+		"  float back = 0.0;\n" +
+		"  for (int r = 0; r < 8; r++){\n" +
+		"    float az = float(r) * 0.785398;\n" +
+		"    float el = mod(float(r), 2.0) < 0.5 ? 0.45 : 1.05;\n" +   // ~26 and ~60 degrees up
+		"    vec3 d = (t1 * cos(az) + t2 * sin(az)) * cos(el) + N * sin(el);\n" +
+		"    if (traceBVH(P0, d, 1000.0, 1.0) > 0.0) back += 1.0;\n" +
+		"  }\n" +
+		"  return back > 2.5;\n" +
 		"}\n" +
 		"vec2 atlasRC(float i){\n" +
 		"  float row = floor(i / probeTex.x);\n" +
@@ -1933,15 +2088,12 @@ function _ensureGIShaders(scene) {
 		"}\n" +
 		"void main(void){\n" +
 		"  vec3 N = normalize(vNormalW);\n" +
-		"  float vs = giParams.y;\n" +
-		"  vec2 e = vec2(vs, 0.0);\n" +
-		"  vec3 P = vPositionW + N * vs * 1.5;\n" +
-		// Sampled at the lifted point: on the surface itself, its own shell fills the
-		// neighbours on both sides and the offset cancels to zero.
-		"  vec3 esc = vec3(\n" +
-		"    sampleGrid(P - e.xyy) - sampleGrid(P + e.xyy),\n" +
-		"    sampleGrid(P - e.yxy) - sampleGrid(P + e.yxy),\n" +
-		"    sampleGrid(P - e.yyx) - sampleGrid(P + e.yyx));\n" +
+		// Probe weights are taken a little off the surface (as before); visibility rays
+		// start 1 cm off it, where exact triangles need no further offset.
+		"  vec3 P = vPositionW + N * giParams.y * 1.5;\n" +
+		"  vec3 P0 = pushOut(vPositionW + N * 0.01, N);\n" +
+		"  P += P0 - (vPositionW + N * 0.01);\n" +
+		"  bool inside = insideGeometry(P0, N);\n" +
 		"  vec3 g = (P - probeMin) / probeN.w;\n" +
 		"  vec3 base = clamp(floor(g), vec3(0.0), probeN.xyz - 2.0);\n" +
 		"  vec3 f = clamp(g - base, 0.0, 1.0);\n" +
@@ -1952,7 +2104,7 @@ function _ensureGIShaders(scene) {
 		// dark blobs repeating with the lattice); only then, widen to the cell's
 		// 4x4x4 neighbourhood, weighted by inverse squared distance.
 		"  for (int k = 0; k < 72; k++){\n" +
-		"    if (k == 8 && wsum > 1e-5) break;\n" +
+		"    if (inside || (k == 8 && wsum > 1e-5)) break;\n" +
 		"    vec3 o;\n" +
 		"    float wd = 1.0;\n" +
 		"    if (k < 8){\n" +
@@ -1979,7 +2131,7 @@ function _ensureGIShaders(scene) {
 		"    float wn = dot(normalize(dv), N) * 0.5 + 0.5;\n" +
 		"    float w = wd * (wn * wn + 0.2);\n" +
 		"    if (w < 1e-5) continue;\n" +
-		"    float vis = softVisible(P, pp.xyz, esc);\n" +
+		"    float vis = softVisible(P0, pp.xyz, k < 8 ? 4.0 : 1.0);\n" +
 		"    if (vis < 0.01) continue;\n" +
 		"    w *= vis;\n" +
 		"    float sx = rc.x * 4.0 + 0.5, sv = (rc.y + 0.5) / probeTex.w;\n" +
@@ -2048,6 +2200,117 @@ var GI_SH_FRAGMENT =
 	"  gl_FragColor = vec4(acc * (12.566371 / wsum), 1.0);\n" +
 	"}\n";
 
+// Triangle BVH of every bake occluder, for the GI visibility rays (exact, so no
+// voxel staircase to tunnel through). Flattened depth-first with skip links: a
+// node's first child is the next node, `miss` jumps past its subtree, so the
+// shader walks it without a stack (WebGL1). Each triangle's front side follows
+// its vertex normals (exported materials are double-sided, winding is not trusted).
+// Textures, RGBA float, GI_BVH_TEX_W texels per row:
+//   nodes: 2 texels — (min.xyz, miss), (max.xyz, leaf); leaf = -1 inner, else start*8 + count
+//   tris:  4 texels — v0, e1 = v1 - v0, e2 = v2 - v0, front normal
+function _bakeBuildBVH(scene) {
+	var tris = [];
+	var a = new BABYLON.Vector3(), c = new BABYLON.Vector3(), d = new BABYLON.Vector3(), nt = new BABYLON.Vector3();
+	// Alpha-blended meshes (logo decals) are mostly see-through: as solid triangles they
+	// would cut the wall behind them off from every probe.
+	scene.meshes.filter(function (m) {
+		return _isBakeOccluder(m) && !(m.material && m.material.needAlphaBlending && m.material.needAlphaBlending());
+	}).forEach(function (m) {
+		var pos = m.getVerticesData(BABYLON.VertexBuffer.PositionKind);
+		var nor = m.getVerticesData(BABYLON.VertexBuffer.NormalKind);
+		var idx = m.getIndices();
+		if (!pos || !idx) return;
+		var wm = m.computeWorldMatrix(true);
+		for (var t = 0; t + 2 < idx.length; t += 3) {
+			var i0 = idx[t] * 3, i1 = idx[t + 1] * 3, i2 = idx[t + 2] * 3;
+			BABYLON.Vector3.TransformCoordinatesFromFloatsToRef(pos[i0], pos[i0 + 1], pos[i0 + 2], wm, a);
+			BABYLON.Vector3.TransformCoordinatesFromFloatsToRef(pos[i1], pos[i1 + 1], pos[i1 + 2], wm, c);
+			BABYLON.Vector3.TransformCoordinatesFromFloatsToRef(pos[i2], pos[i2 + 1], pos[i2 + 2], wm, d);
+			var e1x = c.x - a.x, e1y = c.y - a.y, e1z = c.z - a.z;
+			var e2x = d.x - a.x, e2y = d.y - a.y, e2z = d.z - a.z;
+			var fx = e1y * e2z - e1z * e2y, fy = e1z * e2x - e1x * e2z, fz = e1x * e2y - e1y * e2x;
+			var fl = Math.sqrt(fx * fx + fy * fy + fz * fz);
+			if (fl < 1e-12) continue;
+			fx /= fl; fy /= fl; fz /= fl;
+			if (nor) {
+				BABYLON.Vector3.TransformNormalFromFloatsToRef(
+					nor[i0] + nor[i1] + nor[i2], nor[i0 + 1] + nor[i1 + 1] + nor[i2 + 1],
+					nor[i0 + 2] + nor[i1 + 2] + nor[i2 + 2], wm, nt);
+				if (fx * nt.x + fy * nt.y + fz * nt.z < 0) { fx = -fx; fy = -fy; fz = -fz; }
+			}
+			tris.push([a.x, a.y, a.z, e1x, e1y, e1z, e2x, e2y, e2z, fx, fy, fz]);
+		}
+	});
+	var nT = tris.length;
+	if (!nT) return null;
+	var cen = new Float32Array(nT * 3), bmin = new Float32Array(nT * 3), bmax = new Float32Array(nT * 3);
+	tris.forEach(function (q, i) {
+		for (var k = 0; k < 3; k++) {
+			var v0 = q[k], v1 = q[k] + q[3 + k], v2 = q[k] + q[6 + k];
+			bmin[i * 3 + k] = Math.min(v0, v1, v2);
+			bmax[i * 3 + k] = Math.max(v0, v1, v2);
+			cen[i * 3 + k] = (v0 + v1 + v2) / 3;
+		}
+	});
+	var ids = new Int32Array(nT);
+	for (var i = 0; i < nT; i++) ids[i] = i;
+	var nodes = [];
+	function build(lo, hi) {
+		var node = { mn: [1e30, 1e30, 1e30], mx: [-1e30, -1e30, -1e30], leaf: -1, miss: 0 };
+		var cmn = [1e30, 1e30, 1e30], cmx = [-1e30, -1e30, -1e30];
+		for (var i = lo; i < hi; i++) {
+			var t = ids[i];
+			for (var k = 0; k < 3; k++) {
+				node.mn[k] = Math.min(node.mn[k], bmin[t * 3 + k]);
+				node.mx[k] = Math.max(node.mx[k], bmax[t * 3 + k]);
+				cmn[k] = Math.min(cmn[k], cen[t * 3 + k]);
+				cmx[k] = Math.max(cmx[k], cen[t * 3 + k]);
+			}
+		}
+		nodes.push(node);
+		if (hi - lo <= 4) {
+			node.leaf = lo * 8 + (hi - lo);
+		} else {
+			var ax = 0;
+			if (cmx[1] - cmn[1] > cmx[ax] - cmn[ax]) ax = 1;
+			if (cmx[2] - cmn[2] > cmx[ax] - cmn[ax]) ax = 2;
+			var part = Array.prototype.slice.call(ids, lo, hi);
+			part.sort(function (p, q) { return cen[p * 3 + ax] - cen[q * 3 + ax]; });
+			ids.set(part, lo);
+			var mid = (lo + hi) >> 1;
+			build(lo, mid);
+			build(mid, hi);
+		}
+		node.miss = nodes.length;
+	}
+	build(0, nT);
+	var TW = GI_BVH_TEX_W;
+	var nodeRows = Math.ceil(nodes.length * 2 / TW), triRows = Math.ceil(nT * 4 / TW);
+	var maxTex = scene.getEngine().getCaps().maxTextureSize || 4096;
+	if (nodeRows > maxTex || triRows > maxTex) return null;
+	var nd = new Float32Array(nodeRows * TW * 4);
+	nodes.forEach(function (n, i) {
+		nd.set([n.mn[0], n.mn[1], n.mn[2], n.miss, n.mx[0], n.mx[1], n.mx[2], n.leaf], i * 8);
+	});
+	var td = new Float32Array(triRows * TW * 4);
+	for (var j = 0; j < nT; j++) {
+		var q = tris[ids[j]];
+		td.set([q[0], q[1], q[2], 0, q[3], q[4], q[5], 0, q[6], q[7], q[8], 0, q[9], q[10], q[11], 0], j * 16);
+	}
+	function tex(data, rows) {
+		var t = new BABYLON.RawTexture(data, TW, rows, BABYLON.Constants.TEXTUREFORMAT_RGBA, scene,
+			false, false, BABYLON.Texture.NEAREST_SAMPLINGMODE, BABYLON.Constants.TEXTURETYPE_FLOAT);
+		t.wrapU = BABYLON.Texture.CLAMP_ADDRESSMODE;
+		t.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
+		return t;
+	}
+	return {
+		nodeTex: tex(nd, nodeRows), triTex: tex(td, triRows),
+		info: new BABYLON.Vector4(nodes.length, nodeRows, triRows, TW),
+		tris: nT, nodes: nodes.length
+	};
+}
+
 // Build GI resources and compile everything the capture and apply passes render
 // with. Leaves b.gi.ready false (GI skipped) on any missing capability.
 async function _giPrepare(scene, yieldFn) {
@@ -2065,13 +2328,17 @@ async function _giPrepare(scene, yieldFn) {
 			{ vertex: "ovgalBake", fragment: "ovgalGI" },
 			{
 				attributes: ["position", "normal", "uv2"],
-				uniforms: ["world", "gridMin", "gridN", "gridTile", "giParams",
-					"probeMin", "probeN", "probeTex"],
-				samplers: ["prevTex", "aoGrid", "shTex", "probePos", "aoSampler"]
+				uniforms: ["world", "giParams", "probeMin", "probeN", "probeTex", "bvhInfo"],
+				samplers: ["prevTex", "shTex", "probePos", "aoSampler", "bvhNodes", "bvhTris"]
 			});
 		b.giMat.backFaceCulling = false;
 	}
+	if (!b.bvh) {
+		console.warn("GI: no occluder triangles or BVH over the texture limit — skipped");
+		return;
+	}
 	if (!b.gi) {
+		var bvh = b.bvh;
 		var gi = _giPlaceProbes();
 		gi.posTex = new BABYLON.RawTexture(gi.pos, gi.PW, gi.rows,
 			BABYLON.Constants.TEXTUREFORMAT_RGBA, scene, false, false,
@@ -2102,7 +2369,7 @@ async function _giPrepare(scene, yieldFn) {
 		var g = b.aoGrid;
 		console.log("GI: " + gi.valid.length + " probe(s) of " + gi.nActive + " active, lattice "
 			+ gi.PX + "x" + gi.PY + "x" + gi.PZ + " @ " + gi.S.toFixed(2) + "m (voxel "
-			+ g.vs.toFixed(3) + "m), " + GI_MODE + " bounce(s)");
+			+ g.vs.toFixed(3) + "m), " + GI_MODE + " bounce(s), BVH " + bvh.tris + " tris / " + bvh.nodes + " nodes");
 	}
 	var gi2 = b.gi;
 	if (!gi2.valid.length) return;
@@ -2146,14 +2413,13 @@ function _giBegin() {
 	});
 	rp.cubeTexture.clearColor = new BABYLON.Color4(0, 0, 0, 1);
 	gi.probe = rp;
-	m.setVector3("gridMin", new BABYLON.Vector3(g.min.x, g.min.y, g.min.z));
-	m.setVector4("gridN", new BABYLON.Vector4(g.Nx, g.Ny, g.Nz, 0));
-	m.setVector4("gridTile", new BABYLON.Vector4(g.tilesX, g.tilesY, g.texW, g.texH));
 	m.setVector4("giParams", new BABYLON.Vector4(GI_STRENGTH, g.vs, b.aoStrength, GI_DEBUG ? 1 : 0));
 	m.setVector3("probeMin", new BABYLON.Vector3(g.min.x, g.min.y, g.min.z));
 	m.setVector4("probeN", new BABYLON.Vector4(gi.PX, gi.PY, gi.PZ, gi.S));
 	m.setVector4("probeTex", new BABYLON.Vector4(gi.PW, gi.rows, gi.PW * 4, gi.rows));
-	m.setTexture("aoGrid", b.aoGridTex);
+	m.setVector4("bvhInfo", b.bvh.info);
+	m.setTexture("bvhNodes", b.bvh.nodeTex);
+	m.setTexture("bvhTris", b.bvh.triTex);
 	m.setTexture("shTex", gi.shRTT);
 	m.setTexture("probePos", gi.posTex);
 }
@@ -2185,18 +2451,31 @@ function _giCaptureProbe(n) {
 	gi.renderer.render(gi.wrapper, gi.shRTT);
 }
 
-// buffers[F] + gathered indirect -> buffers[1 - F], every lightmap.
-function _giApply() {
+// buffers[F] + gathered indirect -> buffers[1 - F], for one lightmap, in scissored
+// GI_TILE² tiles: a whole 1024² map is 2-3 s of GPU work on an integrated GPU, past
+// the driver's reset limit (lost context). Each tile is waited on, so a frame holds
+// ~GI_FRAME_MS of GPU work before yieldFn lets the page paint.
+async function _giApply(lm, engine, yieldFn) {
 	var b = _ovgal_bake, m = b.giMat;
 	var F = b.passes.length % 2;
-	b.lightmaps.forEach(function (lm) {
-		var out = lm.buffers[1 - F];
-		m.setTexture("prevTex", lm.buffers[F]);
-		m.setTexture("aoSampler", lm.aoBuffer);
-		lm.meshes.forEach(function (mesh) { out.setMaterialForRendering(mesh, m); });
-		out.render();
-		lm.meshes.forEach(function (mesh) { out.setMaterialForRendering(mesh, b.material); });
-	});
+	var out = lm.buffers[1 - F], size = out.getSize();
+	m.setTexture("prevTex", lm.buffers[F]);
+	m.setTexture("aoSampler", lm.aoBuffer);
+	lm.meshes.forEach(function (mesh) { out.setMaterialForRendering(mesh, m); });
+	var t0 = performance.now();
+	for (var y = 0; y < size.height; y += GI_TILE) {
+		for (var x = 0; x < size.width; x += GI_TILE) {
+			engine.enableScissor(x, y, Math.min(GI_TILE, size.width - x), Math.min(GI_TILE, size.height - y));
+			out.render();
+			engine.disableScissor();
+			_bakeGpuSync(engine);
+			if (performance.now() - t0 > GI_FRAME_MS) {
+				await yieldFn();
+				t0 = performance.now();
+			}
+		}
+	}
+	lm.meshes.forEach(function (mesh) { out.setMaterialForRendering(mesh, b.material); });
 	b.giParity = 1;
 }
 
@@ -2553,6 +2832,7 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 			Promise.all([
 				_ovgal_bake.depthMat.forceCompilationAsync(anyMesh),
 				_ovgal_bake.aoMat.forceCompilationAsync(anyMesh),
+				_ovgal_bake.aoBVHMat.forceCompilationAsync(anyMesh),
 				_ovgal_bake.material.forceCompilationAsync(anyMesh)
 			]).then(async function () {
 				// Paced mode (loader visible — both first load and revisit) spreads the
@@ -2580,7 +2860,7 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 				_buildAOGrid(scene);
 				timer.mark("ao-grid");
 				await step(74);
-				_runAO();
+				await _runAO(engine, paintYield);
 				timer.mark("ao-render");
 				if (GI_MODE) {
 					await _giPrepare(scene, paintYield);
@@ -2642,7 +2922,17 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 									last_ = performance.now();
 								}
 							}
-							_giApply();
+							for (var li = 0; li < _ovgal_bake.lightmaps.length; li++) {
+								var a0 = performance.now();
+								await _giApply(_ovgal_bake.lightmaps[li], engine, async function () {
+									var y2 = performance.now();
+									await paintYield();
+									timer.yielded(performance.now() - y2);
+								});
+								if (prof) console.log("GI apply " + _ovgal_bake.lightmaps[li].name + ": "
+									+ Math.round(performance.now() - a0) + " ms (incl. yields)");
+							}
+							last_ = performance.now();
 						}
 						_giEnd();
 						timer.mark("gi");
