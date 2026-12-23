@@ -1819,7 +1819,8 @@ function _giPlaceProbes() {
 	}
 	// Air pockets sealed inside walls read dark; a receiver whose lifted point is
 	// buried in a wall voxel sees through that wall, so pocket probes bleed in as
-	// hard-edged dark bands. Keep only the largest connected air space.
+	// hard-edged dark bands. Keep only the air space the visitor stands in: the largest one
+	// can be the outside of the building (round rooms, space over a ceiling).
 	var NN = Nx * Ny * Nz, comp = new Int32Array(NN), queue = new Int32Array(NN);
 	var mainComp = 0, mainSize = 0, nComp = 0;
 	for (var seed = 0; seed < NN; seed++) {
@@ -1841,6 +1842,11 @@ function _giPlaceProbes() {
 			}
 		}
 		if (tail > mainSize) { mainSize = tail; mainComp = nComp; }
+	}
+	var eye = b.scene.activeCamera && b.scene.activeCamera.position;
+	if (eye) {
+		var ex = Math.floor((eye.x - g.min.x) / vs), ey = Math.floor((eye.y - g.min.y) / vs), ez = Math.floor((eye.z - g.min.z) / vs);
+		if (!solid(ex, ey, ez)) mainComp = comp[ex + Nx * (ey + Ny * ez)];
 	}
 	function free(ix, iy, iz) {
 		return !solid(ix, iy, iz) && comp[ix + Nx * (iy + Ny * iz)] === mainComp
@@ -1987,6 +1993,7 @@ function _bvhGLSL(eng) {
 		// Stackless walk: nodes are in depth-first order, so a node's first child is the
 		// next node and 'miss' skips its whole subtree. Mode 0: any hit -> 1.0, none -> 0.0.
 		// Mode 1: closest hit -> dot(d, front normal) (> 0: a back face), none -> 0.0.
+		// Mode 2: as mode 1, but a small object never counts as a back face.
 		"vec2 hitBVH(vec3 o, vec3 d, float tmax, float mode){\n" +
 		"  vec3 inv = invDir(d);\n" +
 		"  float i = 0.0, best = tmax, bestTri = -1.0;\n" +
@@ -2007,6 +2014,7 @@ function _bvhGLSL(eng) {
 		"    i = A.w;\n" +
 		"  }\n" +
 		"  if (mode < 0.5 || bestTri < 0.0) return vec2(0.0, best);\n" +
+		"  if (mode > 1.5 && triTexel(bestTri * 4.0).w > 0.5) return vec2(0.0, best);\n" +
 		"  return vec2(dot(d, triTexel(bestTri * 4.0 + 3.0).xyz), best);\n" +
 		"}\n" +
 		"float traceBVH(vec3 o, vec3 d, float tmax, float mode){ return hitBVH(o, d, tmax, mode).x; }\n" +
@@ -2076,7 +2084,8 @@ function _ensureGIShaders(scene) {
 		"  return v / nr;\n" +
 		"}\n" +
 		// A texel whose hemisphere mostly sees back faces is inside geometry (outer wall
-		// faces, floor under a wall, the back of a panel): nothing there to light.
+		// faces, floor under a wall, the back of a panel): nothing there to light. Small
+		// objects (benches, light tracks) are often not closed, and bury nothing (mode 2).
 		"bool insideGeometry(vec3 P0, vec3 N){\n" +
 		"  vec3 t1 = normalize(cross(N, abs(N.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));\n" +
 		"  vec3 t2 = cross(N, t1);\n" +
@@ -2085,7 +2094,7 @@ function _ensureGIShaders(scene) {
 		"    float az = float(r) * 0.785398;\n" +
 		"    float el = mod(float(r), 2.0) < 0.5 ? 0.45 : 1.05;\n" +   // ~26 and ~60 degrees up
 		"    vec3 d = (t1 * cos(az) + t2 * sin(az)) * cos(el) + N * sin(el);\n" +
-		"    if (traceBVH(P0, d, 1000.0, 1.0) > 0.0) back += 1.0;\n" +
+		"    if (traceBVH(P0, d, 1000.0, 2.0) > 0.0) back += 1.0;\n" +
 		"  }\n" +
 		"  return back > 2.5;\n" +
 		"}\n" +
@@ -2219,6 +2228,39 @@ var GI_SH_FRAGMENT =
 	"  gl_FragColor = vec4(acc * (12.566371 / wsum), 1.0);\n" +
 	"}\n";
 
+// 1 for every triangle of a small object, 0 for walls, panels, floors. Triangles sharing a
+// corner (to 1 mm) are one object; it is small when its box is under GI_SMALL_OBJECT in two
+// of the three directions, so a long bench or light track counts and a panel does not.
+var GI_SMALL_OBJECT = 1.0;   // m
+function _bakeSmallObjects(tris) {
+	var parent = [], ids = new Map();
+	function root(i) { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; }
+	function corner(x, y, z) {
+		var k = Math.round(x * 1000) + ',' + Math.round(y * 1000) + ',' + Math.round(z * 1000), i = ids.get(k);
+		if (i === undefined) { i = parent.length; parent.push(i); ids.set(k, i); }
+		return i;
+	}
+	var first = tris.map(function (q) {
+		var i = corner(q[0], q[1], q[2]);
+		parent[root(corner(q[0] + q[3], q[1] + q[4], q[2] + q[5]))] = root(i);
+		parent[root(corner(q[0] + q[6], q[1] + q[7], q[2] + q[8]))] = root(i);
+		return i;
+	});
+	var boxes = {};
+	tris.forEach(function (q, t) {
+		var o = root(first[t]), b = boxes[o] || (boxes[o] = [1e30, 1e30, 1e30, -1e30, -1e30, -1e30]);
+		for (var k = 0; k < 3; k++) {
+			b[k] = Math.min(b[k], q[k], q[k] + q[3 + k], q[k] + q[6 + k]);
+			b[3 + k] = Math.max(b[3 + k], q[k], q[k] + q[3 + k], q[k] + q[6 + k]);
+		}
+	});
+	return tris.map(function (q, t) {
+		var b = boxes[root(first[t])];
+		var size = [b[3] - b[0], b[4] - b[1], b[5] - b[2]].sort(function (x, y) { return x - y; });
+		return size[1] < GI_SMALL_OBJECT ? 1 : 0;
+	});
+}
+
 // Triangle BVH of every bake occluder, for the GI visibility rays (exact, so no
 // voxel staircase to tunnel through). Flattened depth-first with skip links: a
 // node's first child is the next node, `miss` jumps past its subtree, so the
@@ -2228,7 +2270,7 @@ var GI_SH_FRAGMENT =
 // and tiny fixture parts in the same boxes, and rays opened 3-5x more of them.
 // Textures, RGBA float, GI_BVH_TEX_W texels per row:
 //   nodes: 2 texels — (min.xyz, miss), (max.xyz, leaf); leaf = -1 inner, else start*8 + count
-//   tris:  4 texels — v0, e1 = v1 - v0, e2 = v2 - v0, front normal
+//   tris:  4 texels — (v0, small object), e1 = v1 - v0, e2 = v2 - v0, front normal
 function _bakeBuildBVH(scene) {
 	var tris = [];
 	var a = new BABYLON.Vector3(), c = new BABYLON.Vector3(), d = new BABYLON.Vector3(), nt = new BABYLON.Vector3();
@@ -2264,6 +2306,7 @@ function _bakeBuildBVH(scene) {
 	});
 	var nT = tris.length;
 	if (!nT) return null;
+	var small = _bakeSmallObjects(tris);
 	var cen = new Float32Array(nT * 3), bmin = new Float32Array(nT * 3), bmax = new Float32Array(nT * 3);
 	tris.forEach(function (q, i) {
 		for (var k = 0; k < 3; k++) {
@@ -2371,7 +2414,7 @@ function _bakeBuildBVH(scene) {
 	var td = new Float32Array(triRows * TW * 4);
 	for (var j = 0; j < nT; j++) {
 		var q = tris[ids[j]];
-		td.set([q[0], q[1], q[2], 0, q[3], q[4], q[5], 0, q[6], q[7], q[8], 0, q[9], q[10], q[11], 0], j * 16);
+		td.set([q[0], q[1], q[2], small[ids[j]], q[3], q[4], q[5], 0, q[6], q[7], q[8], 0, q[9], q[10], q[11], 0], j * 16);
 	}
 	function tex(data, rows) {
 		var t = new BABYLON.RawTexture(data, TW, rows, BABYLON.Constants.TEXTUREFORMAT_RGBA, scene,
