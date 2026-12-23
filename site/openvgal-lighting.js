@@ -1437,7 +1437,7 @@ function _buildAOGrid(scene) {
 // march when the BVH is unavailable. Rendered in scissored GI_TILE² tiles, each
 // waited on, yielding after ~GI_FRAME_MS, so no single submit nears the driver's
 // reset limit on an integrated GPU.
-async function _runAO(engine, yieldFn) {
+async function _runAO(engine, yieldFn, onFrac) {
 	var b = _ovgal_bake;
 	if (!b.aoGrid || b.lightmaps.length === 0) return;
 	var g = b.aoGrid;
@@ -1469,6 +1469,7 @@ async function _runAO(engine, yieldFn) {
 	m.setArray3("aoDirs", flat);
 
 	var t0 = performance.now();
+	var texels = _bakeTexels(b.lightmaps, true), texelsDone = 0;
 	for (var k = 0; k < b.lightmaps.length; k++) {
 		var buf = b.lightmaps[k].aoBuffer, size = buf.getSize();
 		buf.renderList.forEach(function (mesh) { buf.setMaterialForRendering(mesh, m); });
@@ -1478,7 +1479,9 @@ async function _runAO(engine, yieldFn) {
 				buf.render();
 				engine.disableScissor();
 				_bakeGpuSync(engine);
+				texelsDone += Math.min(GI_TILE, size.width - x) * Math.min(GI_TILE, size.height - y);
 				if (performance.now() - t0 > GI_FRAME_MS) {
+					onFrac(texelsDone / texels);
 					await yieldFn();
 					t0 = performance.now();
 				}
@@ -2528,16 +2531,19 @@ function _giCaptureProbe(n) {
 // map of traced texels is 2-3 s of GPU work on an integrated GPU, past the driver's
 // reset limit (lost context). Each tile is waited on, so a frame holds ~GI_FRAME_MS
 // of GPU work before yieldFn lets the page paint.
-async function _giRenderTiled(out, engine, yieldFn) {
+async function _giRenderTiled(out, engine, yieldFn, onFrac) {
 	var size = out.getSize();
 	var t0 = performance.now();
+	var tiles = Math.ceil(size.width / GI_TILE) * Math.ceil(size.height / GI_TILE), tile = 0;
 	for (var y = 0; y < size.height; y += GI_TILE) {
 		for (var x = 0; x < size.width; x += GI_TILE) {
 			engine.enableScissor(x, y, Math.min(GI_TILE, size.width - x), Math.min(GI_TILE, size.height - y));
 			out.render();
 			engine.disableScissor();
 			_bakeGpuSync(engine);
+			tile++;
 			if (performance.now() - t0 > GI_FRAME_MS) {
+				onFrac(tile / tiles);
 				await yieldFn();
 				t0 = performance.now();
 			}
@@ -2547,7 +2553,7 @@ async function _giRenderTiled(out, engine, yieldFn) {
 
 // buffers[F] + gathered indirect -> buffers[1 - F], for one lightmap: trace the
 // indirect light into a small temporary map, then upsample it onto the direct bake.
-async function _giApply(lm, engine, yieldFn) {
+async function _giApply(lm, engine, yieldFn, onFrac) {
 	var b = _ovgal_bake, m = b.giMat;
 	var F = b.passes.length % 2;
 	var out = lm.buffers[1 - F];
@@ -2566,10 +2572,10 @@ async function _giApply(lm, engine, yieldFn) {
 	m.setTexture("aoSampler", lm.aoBuffer);
 	m.setTexture("giLow", lm.aoBuffer);   // unused in pass 0; must not be the map being written
 	m.setFloat("giPass", 0);
-	await _giRenderTiled(low, engine, yieldFn);
+	await _giRenderTiled(low, engine, yieldFn, function (f) { onFrac(f / 2); });
 	m.setTexture("giLow", low);
 	m.setFloat("giPass", 1);
-	await _giRenderTiled(out, engine, yieldFn);
+	await _giRenderTiled(out, engine, yieldFn, function (f) { onFrac(0.5 + f / 2); });
 	lm.meshes.forEach(function (mesh) { out.setMaterialForRendering(mesh, b.material); });
 	low.dispose();
 	b.giParity = 1;
@@ -2813,6 +2819,25 @@ function _lightmapSizeRange(lightmaps) {
 	return (lo === hi ? hi : lo + "–" + hi) + "²";
 }
 
+// Rough cost of each bake phase in ms (Intel HD 520), used only to share the progress
+// bar out between phases: their ratios matter, not the absolute speed.
+var BAKE_COST = {
+	setup: 100,                              // AO grid
+	ao: function (lms) { return 2e-3 * _bakeTexels(lms, true); },
+	giPrepare: 130,
+	direct: function (lms, passes) { return 150 + 5e-7 * passes * _bakeTexels(lms); },
+	probes: function (n) { return 1.3 * n; },
+	giMap: function (lm) { return 100 + 3.5e-4 * lm.size * lm.size; }
+};
+var BAKE_PROBES_GUESS = 500;   // stands in for the probe count until the probes are placed
+
+function _bakeTexels(lms, ao) {
+	return lms.reduce(function (s, lm) {
+		var n = ao ? lm.aoBuffer.getSize().width : lm.size;
+		return s + n * n;
+	}, 0);
+}
+
 function setupLightmapBake(scene, onComplete, onProgress) {
 	var timer = _bakeTimer(scene.getEngine());
 	// Fired once the bake has committed (or on any early abort), so the caller can
@@ -2940,29 +2965,44 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 				var engine = scene.getEngine();
 				var prof = null;
 				timer.mark("compile");
-				// Progress step: bump the bar, let it paint, keep the wait out of the timings.
-				var step = async function (pct) {
+				// The bar follows estimated time. Each phase takes its share of what is left
+				// of the bar, given its cost and the cost of the phases still to come (rest),
+				// so a revised estimate never moves the bar back.
+				var barFrom = 0, barTo = 0;
+				var at = function (frac) {
+					report(Math.min(99, Math.round(barFrom + (barTo - barFrom) * frac)));
+				};
+				// Start a phase: move the bar, let it paint, keep the wait out of the timings.
+				var phase = async function (cost, rest) {
+					barFrom = barTo;
+					barTo = barFrom + (100 - barFrom) * cost / (cost + rest);
 					if (!paced) return;
-					report(pct);
+					at(0);
 					var y0 = performance.now();
 					await paintYield();
 					timer.yielded(performance.now() - y0);
 				};
+				var lms = _ovgal_bake.lightmaps;
+				var giMapCost = lms.reduce(function (s, lm) { return s + BAKE_COST.giMap(lm); }, 0);
+				var directCost = function () { return BAKE_COST.direct(lms, _ovgal_bake.passes.length); };
+				var giCost = function (probes) { return GI_MODE * (BAKE_COST.probes(probes) + giMapCost); };
+				var aoCost = BAKE_COST.ao(lms);
+				var giRest = GI_MODE ? BAKE_COST.giPrepare + giCost(BAKE_PROBES_GUESS) : 0;
 
-				await step(45);
-				_buildShadowMaps(scene);
+				_buildShadowMaps(scene);   // first: directCost() needs the pass count
 				timer.mark("pass-setup");
-				await step(60);
+				await phase(BAKE_COST.setup, aoCost + directCost() + giRest);
 				_buildAOGrid(scene);
 				timer.mark("ao-grid");
-				await step(74);
-				await _runAO(engine, paintYield);
+				await phase(aoCost, directCost() + giRest);
+				await _runAO(engine, paintYield, at);
 				timer.mark("ao-render");
 				if (GI_MODE) {
+					await phase(BAKE_COST.giPrepare, directCost() + giCost(BAKE_PROBES_GUESS));
 					await _giPrepare(scene, paintYield);
 					timer.mark("gi-prepare");
 				}
-				await step(82);
+				await phase(directCost(), _giReady() ? giCost(_ovgal_bake.gi.valid.length) : 0);
 
 				if (_runBakeSetup()) {
 					// The bake cost is (meshes × light-passes), and a room can be heavy in
@@ -2975,7 +3015,6 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 					var total = P * list.length;
 					var unit_ = 0;
 					var giOn = _giReady();
-					var span = giOn ? 12 : 17;
 					_ovgal_bake.baked.forEach(function (it) { if (it.view) it.view.unfreeze(); });
 					// ?bakeprofile=1: GPU time of shadow-map renders vs per-mesh accumulation.
 					prof = BAKE_PROFILE ? _bakeProfiler(engine) : null;
@@ -2991,7 +3030,7 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 							unit_++;
 							// ~120 ms of work per visible step: smooth bar, ~15% overhead.
 							if (performance.now() - last_ > 120) {
-								report(82 + Math.round(span * unit_ / total));   // 82 -> 99 (94 with GI)
+								at(unit_ / total);
 								if (prof) _bakeGpuSync(engine);   // profiling: keep GPU work out of the wait
 								var y0 = performance.now();
 								await paintYield();
@@ -3004,6 +3043,8 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 					if (giOn) {
 						// Indirect bounces: capture every probe (yielding ~120 ms), then gather.
 						var gi = _ovgal_bake.gi, nv = gi.valid.length;
+						var giTotal = giCost(nv), giDone = 0;
+						await phase(giTotal, 0);
 						_giBegin();
 						await Promise.all(gi.capReady);
 						for (var bounce = 0; bounce < GI_MODE; bounce++) {
@@ -3011,20 +3052,23 @@ function setupLightmapBake(scene, onComplete, onProgress) {
 							for (var n = 0; n < nv; n++) {
 								_giCaptureProbe(n);
 								if (performance.now() - last_ > 120) {
-									report(94 + Math.round(5 * (bounce * nv + n) / (GI_MODE * nv)));
+									at((giDone + BAKE_COST.probes(n)) / giTotal);
 									var y1 = performance.now();
 									await paintYield();
 									timer.yielded(performance.now() - y1);
 									last_ = performance.now();
 								}
 							}
+							giDone += BAKE_COST.probes(nv);
 							for (var li = 0; li < _ovgal_bake.lightmaps.length; li++) {
 								var a0 = performance.now();
+								var mapCost = BAKE_COST.giMap(_ovgal_bake.lightmaps[li]);
 								await _giApply(_ovgal_bake.lightmaps[li], engine, async function () {
 									var y2 = performance.now();
 									await paintYield();
 									timer.yielded(performance.now() - y2);
-								});
+								}, function (f) { at((giDone + mapCost * f) / giTotal); });
+								giDone += mapCost;
 								if (prof) console.log("GI apply " + _ovgal_bake.lightmaps[li].name + ": "
 									+ Math.round(performance.now() - a0) + " ms (incl. yields)");
 							}

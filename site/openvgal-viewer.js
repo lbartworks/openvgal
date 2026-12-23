@@ -654,7 +654,6 @@
 							populate_template(config_file_content, current_gallery, scene);
 							if (typeof ovgMark === 'function') ovgMark('artworks populated');
 							console.log("template populated");
-							if (typeof setLightsProgress === 'function') setLightsProgress(30);
 							// Placement mode (?placement=1) shows the room unbaked, lit by the
 							// ambient alone: a baked contact shadow would stay where a moved
 							// frame used to hang, and nothing is re-baked after a move.
