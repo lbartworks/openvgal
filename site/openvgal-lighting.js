@@ -466,6 +466,8 @@ var GI_BVH_MAX_VISITS = 1024; // node visits per ray (worst template measured: ~
 var BAKE_PUSH_OUT = "0.1";  // m: how far behind a neighbouring surface a seam texel may sit and still be moved out
 var GI_BVH_TEX_W = 1024;      // row width of the BVH node / triangle textures
 var GI_TILE = 128;            // GI apply tile (texels): ~40 ms worst measured on an integrated GPU
+var GI_DOWNSCALE = 2;         // indirect light is traced at 1/N lightmap resolution, then upsampled (probes are metres apart)
+var GI_MIN_SIZE = 128;        // ...but never below this size
 var GI_FRAME_MS = 60;         // GPU work per frame during GI apply before yielding a paint
 var GI_MIN_AREA = 1.0;        // m²: lightmaps smaller than this are skipped by probe capture
 var BAKE_AO_SS = 6;       // supersample: re-march the ray set rotated by N stratified angles, averaged
@@ -2040,6 +2042,8 @@ function _ensureGIShaders(scene) {
 		"uniform sampler2D shTex;\n" +     // 4 texels per probe: pre-scaled L1 SH (E/pi)
 		"uniform sampler2D probePos;\n" +  // xyz = probe position, w = valid
 		"uniform sampler2D aoSampler;\n" + // this lightmap's baked AO (.r = AO, .g = 1)
+		"uniform sampler2D giLow;\n" +     // reduced-resolution gather() result, read when giPass = 1
+		"uniform float giPass;\n" +        // 0: write gather() to giLow; 1: upsample it and add it to the bake
 		"uniform vec4 giParams;\n" +       // x = strength, y = voxel size, z = AO strength, w = 1: indirect only (debug)
 		"uniform vec3 probeMin;\n" +
 		"uniform vec4 probeN;\n" +         // xyz = lattice counts, w = spacing
@@ -2086,7 +2090,9 @@ function _ensureGIShaders(scene) {
 		"  float row = floor(i / probeTex.x);\n" +
 		"  return vec2(i - row * probeTex.x, row);\n" +
 		"}\n" +
-		"void main(void){\n" +
+		// Indirect light at this texel. a = 1, or 0.001 with no light where no probe reaches
+		// (inside geometry), so main() can tell buried texels from lit ones.
+		"vec4 gather(void){\n" +
 		"  vec3 N = normalize(vNormalW);\n" +
 		// Probe weights are taken a little off the surface (as before); visibility rays
 		// start 1 cm off it, where exact triangles need no further offset.
@@ -2142,13 +2148,23 @@ function _ensureGIShaders(scene) {
 		"    sum += w * (c0 + c1 * N.y + c2 * N.z + c3 * N.x);\n" +
 		"    wsum += w;\n" +
 		"  }\n" +
-		"  vec3 ind = wsum > 1e-5 ? max(sum / wsum, vec3(0.0)) : vec3(0.0);\n" +
+		"  return wsum > 1e-5 ? vec4(max(sum / wsum, vec3(0.0)), 1.0) : vec4(0.0, 0.0, 0.0, 0.001);\n" +
+		"}\n" +
+		"void main(void){\n" +
+		"  vec4 lo = texture2D(giLow, vUV2);\n" +
+		"  vec2 ao2 = texture2D(aoSampler, vUV2).rg;\n" +
+		"  vec3 direct = texture2D(prevTex, vUV2).rgb;\n" +
+		// Only the smooth interior is upsampled. Where the small map mixes lit texels with
+		// uncovered or buried ones (island borders, contact edges), trace at full resolution.
+		// One gather() call site: it is inlined, and a second one doubles the compile time.
+		"  if (giPass < 0.5 || (lo.a < 0.99 && abs(lo.a - 0.001) > 0.0001)) lo = gather();\n" +
+		"  if (giPass < 0.5){ gl_FragColor = lo; return; }\n" +
+		"  vec3 ind = lo.rgb / lo.a;\n" +
 		// Probes are too coarse for contact shadow: darken by the baked AO, as the
 		// bake does its ambient seed, so the bounce doesn't wash corners flat.
-		"  vec2 ao2 = texture2D(aoSampler, vUV2).rg;\n" +
 		"  float ao = ao2.y > 0.0 ? clamp(ao2.x / ao2.y, 0.0, 1.0) : 1.0;\n" +
 		"  ind *= mix(1.0, ao, giParams.z);\n" +
-		"  vec3 direct = giParams.w > 0.5 ? vec3(0.0) : texture2D(prevTex, vUV2).rgb;\n" +
+		"  if (giParams.w > 0.5) direct = vec3(0.0);\n" +
 		"  gl_FragColor = vec4(direct + ind * giParams.x, 1.0);\n" +
 		"}\n";
 }
@@ -2205,6 +2221,8 @@ var GI_SH_FRAGMENT =
 // node's first child is the next node, `miss` jumps past its subtree, so the
 // shader walks it without a stack (WebGL1). Each triangle's front side follows
 // its vertex normals (exported materials are double-sided, winding is not trusted).
+// Splits minimise the surface area heuristic (SAH): halving by triangle count put walls
+// and tiny fixture parts in the same boxes, and rays opened 3-5x more of them.
 // Textures, RGBA float, GI_BVH_TEX_W texels per row:
 //   nodes: 2 texels — (min.xyz, miss), (max.xyz, leaf); leaf = -1 inner, else start*8 + count
 //   tris:  4 texels — v0, e1 = v1 - v0, e2 = v2 - v0, front normal
@@ -2254,6 +2272,50 @@ function _bakeBuildBVH(scene) {
 	});
 	var ids = new Int32Array(nT);
 	for (var i = 0; i < nT; i++) ids[i] = i;
+	var triArea = tris.map(function (q) {
+		return Math.hypot(q[4] * q[8] - q[5] * q[7], q[5] * q[6] - q[3] * q[8], q[3] * q[7] - q[4] * q[6]) / 2;
+	});
+	var BINS = 16;
+	function emptyBox() { return { n: 0, mn: [1e30, 1e30, 1e30], mx: [-1e30, -1e30, -1e30] }; }
+	function growBox(b, n, mn, mx, o) {
+		b.n += n;
+		for (var k = 0; k < 3; k++) {
+			b.mn[k] = Math.min(b.mn[k], mn[o + k]);
+			b.mx[k] = Math.max(b.mx[k], mx[o + k]);
+		}
+	}
+	function halfArea(b) {
+		var x = b.mx[0] - b.mn[0], y = b.mx[1] - b.mn[1], z = b.mx[2] - b.mn[2];
+		return x * y + y * z + z * x;
+	}
+	// Cheapest split of ids[lo..hi) by binned SAH, or null if every centroid coincides.
+	// cost = child area * triangle count, summed; right(t) tells which side t goes to.
+	function bestSplit(lo, hi, cmn, cmx) {
+		var best = null;
+		for (var ax = 0; ax < 3; ax++) {
+			var ext = cmx[ax] - cmn[ax];
+			if (ext < 1e-9) continue;
+			var bins = [], rightCost = [], i, b;
+			for (b = 0; b < BINS; b++) bins.push(emptyBox());
+			for (i = lo; i < hi; i++) {
+				b = Math.min(BINS - 1, Math.floor((cen[ids[i] * 3 + ax] - cmn[ax]) / ext * BINS));
+				growBox(bins[b], 1, bmin, bmax, ids[i] * 3);
+			}
+			var acc = emptyBox();
+			for (b = BINS - 1; b > 0; b--) {
+				growBox(acc, bins[b].n, bins[b].mn, bins[b].mx, 0);
+				rightCost[b] = acc.n ? halfArea(acc) * acc.n : 0;
+			}
+			acc = emptyBox();
+			for (b = 0; b < BINS - 1; b++) {
+				growBox(acc, bins[b].n, bins[b].mn, bins[b].mx, 0);
+				if (!acc.n || acc.n === hi - lo) continue;
+				var cost = halfArea(acc) * acc.n + rightCost[b + 1];
+				if (!best || cost < best.cost) best = { cost: cost, ax: ax, bin: b, min: cmn[ax], ext: ext };
+			}
+		}
+		return best;
+	}
 	var nodes = [];
 	function build(lo, hi) {
 		var node = { mn: [1e30, 1e30, 1e30], mx: [-1e30, -1e30, -1e30], leaf: -1, miss: 0 };
@@ -2268,16 +2330,27 @@ function _bakeBuildBVH(scene) {
 			}
 		}
 		nodes.push(node);
-		if (hi - lo <= 4) {
+		var part = Array.prototype.slice.call(ids, lo, hi);
+		var sp = hi - lo > 1 ? bestSplit(lo, hi, cmn, cmx) : null;
+		// A leaf holds at most 4 triangles (the shader's loop); smaller groups still split
+		// when opening two more boxes costs less than testing every triangle.
+		if (hi - lo <= 4 && !(sp && 2 + sp.cost / Math.max(halfArea(node), 1e-9) < hi - lo)) {
+			ids.set(part.sort(function (p, q) { return triArea[q] - triArea[p]; }), lo);
 			node.leaf = lo * 8 + (hi - lo);
 		} else {
-			var ax = 0;
-			if (cmx[1] - cmn[1] > cmx[ax] - cmn[ax]) ax = 1;
-			if (cmx[2] - cmn[2] > cmx[ax] - cmn[ax]) ax = 2;
-			var part = Array.prototype.slice.call(ids, lo, hi);
-			part.sort(function (p, q) { return cen[p * 3 + ax] - cen[q * 3 + ax]; });
-			ids.set(part, lo);
 			var mid = (lo + hi) >> 1;
+			if (sp) {
+				var L = [], R = [], areaL = 0, areaR = 0;
+				part.forEach(function (t) {
+					var b = Math.min(BINS - 1, Math.floor((cen[t * 3 + sp.ax] - sp.min) / sp.ext * BINS));
+					if (b <= sp.bin) { L.push(t); areaL += triArea[t]; }
+					else { R.push(t); areaR += triArea[t]; }
+				});
+				// Visit the side with more surface first: visibility rays stop at any hit.
+				if (areaR > areaL) { var swap = L; L = R; R = swap; }
+				ids.set(L.concat(R), lo);
+				mid = lo + L.length;
+			}
 			build(lo, mid);
 			build(mid, hi);
 		}
@@ -2328,8 +2401,8 @@ async function _giPrepare(scene, yieldFn) {
 			{ vertex: "ovgalBake", fragment: "ovgalGI" },
 			{
 				attributes: ["position", "normal", "uv2"],
-				uniforms: ["world", "giParams", "probeMin", "probeN", "probeTex", "bvhInfo"],
-				samplers: ["prevTex", "shTex", "probePos", "aoSampler", "bvhNodes", "bvhTris"]
+				uniforms: ["world", "giPass", "giParams", "probeMin", "probeN", "probeTex", "bvhInfo"],
+				samplers: ["prevTex", "giLow", "shTex", "probePos", "aoSampler", "bvhNodes", "bvhTris"]
 			});
 		b.giMat.backFaceCulling = false;
 	}
@@ -2451,17 +2524,12 @@ function _giCaptureProbe(n) {
 	gi.renderer.render(gi.wrapper, gi.shRTT);
 }
 
-// buffers[F] + gathered indirect -> buffers[1 - F], for one lightmap, in scissored
-// GI_TILE² tiles: a whole 1024² map is 2-3 s of GPU work on an integrated GPU, past
-// the driver's reset limit (lost context). Each tile is waited on, so a frame holds
-// ~GI_FRAME_MS of GPU work before yieldFn lets the page paint.
-async function _giApply(lm, engine, yieldFn) {
-	var b = _ovgal_bake, m = b.giMat;
-	var F = b.passes.length % 2;
-	var out = lm.buffers[1 - F], size = out.getSize();
-	m.setTexture("prevTex", lm.buffers[F]);
-	m.setTexture("aoSampler", lm.aoBuffer);
-	lm.meshes.forEach(function (mesh) { out.setMaterialForRendering(mesh, m); });
+// Render the GI material into one target in scissored GI_TILE² tiles: a whole 1024²
+// map of traced texels is 2-3 s of GPU work on an integrated GPU, past the driver's
+// reset limit (lost context). Each tile is waited on, so a frame holds ~GI_FRAME_MS
+// of GPU work before yieldFn lets the page paint.
+async function _giRenderTiled(out, engine, yieldFn) {
+	var size = out.getSize();
 	var t0 = performance.now();
 	for (var y = 0; y < size.height; y += GI_TILE) {
 		for (var x = 0; x < size.width; x += GI_TILE) {
@@ -2475,7 +2543,35 @@ async function _giApply(lm, engine, yieldFn) {
 			}
 		}
 	}
+}
+
+// buffers[F] + gathered indirect -> buffers[1 - F], for one lightmap: trace the
+// indirect light into a small temporary map, then upsample it onto the direct bake.
+async function _giApply(lm, engine, yieldFn) {
+	var b = _ovgal_bake, m = b.giMat;
+	var F = b.passes.length % 2;
+	var out = lm.buffers[1 - F];
+	var lowSize = Math.min(lm.size, Math.max(GI_MIN_SIZE, lm.size / GI_DOWNSCALE));
+	var low = new BABYLON.RenderTargetTexture("bakeGIRTT_" + lm.name, lowSize, b.scene,
+		false, true, BABYLON.Constants.TEXTURETYPE_HALF_FLOAT);
+	low.wrapU = BABYLON.Texture.CLAMP_ADDRESSMODE;
+	low.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
+	low.clearColor = new BABYLON.Color4(0, 0, 0, 0);
+	low.renderList = lm.meshes.slice();
+	lm.meshes.forEach(function (mesh) {
+		low.setMaterialForRendering(mesh, m);
+		out.setMaterialForRendering(mesh, m);
+	});
+	m.setTexture("prevTex", lm.buffers[F]);
+	m.setTexture("aoSampler", lm.aoBuffer);
+	m.setTexture("giLow", lm.aoBuffer);   // unused in pass 0; must not be the map being written
+	m.setFloat("giPass", 0);
+	await _giRenderTiled(low, engine, yieldFn);
+	m.setTexture("giLow", low);
+	m.setFloat("giPass", 1);
+	await _giRenderTiled(out, engine, yieldFn);
 	lm.meshes.forEach(function (mesh) { out.setMaterialForRendering(mesh, b.material); });
+	low.dispose();
 	b.giParity = 1;
 }
 
