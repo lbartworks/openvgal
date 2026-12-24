@@ -447,12 +447,13 @@ var BAKE_AO_GRID = 96;    // voxels along the room's longest axis (cubic voxels)
 var BAKE_AO_BUF = 256;    // per-mesh AO buffer resolution (AO is low-frequency)
 var BAKE_AO_DIRS = 24;    // hemisphere sample rays (sphere dirs, back hemisphere culled)
 var BAKE_AO_STEPS = 24;   // max march steps per ray (capped by radius)
-// Indirect light (?gi=N, N bounces, max 3): a sparse probe grid. Each probe captures
+// Indirect light: one bounce by default (?gi=N for N bounces, max 3; ?gi=0 turns it
+// off): a sparse probe grid. Each probe captures
 // the baked room in a small cube map, projected to L1 spherical harmonics; texels
 // then gather the 8 surrounding probes, voxel-tested for visibility.
 var GI_MODE = (function () {
 	var m = /[?&]gi=(\d)\b/.exec(location.search);
-	return m ? Math.min(3, +m[1]) : 0;
+	return m ? Math.min(3, +m[1]) : 1;
 })();
 var GI_DEBUG = /[?&]gidebug=1\b/.test(location.search);   // show the indirect term alone
 var GI_SPACING = 1.25;        // probe lattice spacing (m); grown x1.15 until under the cap
@@ -1796,7 +1797,7 @@ function _freeBakeScratch() {
 }
 
 // ---------------------------------------------------------------------------
-// Indirect light (?gi=N). After the direct accumulation, buffers[F] (F = passes % 2)
+// Indirect light (GI_MODE). After the direct accumulation, buffers[F] (F = passes % 2)
 // holds direct light + baked ambient. Each bounce: the views show that bake, every
 // probe captures it (cube map -> L1 SH in the atlas), and the apply pass writes
 // buffers[F] + gathered indirect into buffers[1 - F]. Later bounces capture

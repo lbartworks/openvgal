@@ -110,6 +110,15 @@ The full naming spec, coordinate conversion for the direction vector, and the ba
 2. **Spot lights or Sun:** add spot lights named `splash` or `sun` .
 3. **Fixtures:** model flat rectangles where you want area lights and name them `F_{N}_{dx}_{dy}_{dz}_I{intensity}`. The mesh shape sets the light's width and depth; its position sets the light's position; the name encodes the aim direction (Blender coordinates, `n` prefix = negative) and intensity. Give them the `BJS_glow` material so the bulb reads as a glowing fixture.
 
+### Bounced light
+
+The bake adds one bounce of [indirect light](lighting.md#indirect-light), so a template must be tuned with it on:
+
+- **Keep the ambient low.** The bounce already fills the room. Ambient values set without it usually burn the walls out to white; `0.05`–`0.4` suits most rooms. Compare with `?gi=0` in the address.
+- **Point normals into the air the visitor walks in.** A surface that sees the backs of faces is treated as buried and gets no indirect light, which shows as hard-edged dark patches. That includes an outer shell around the room: its normals must face **inwards**.
+- **Put `Start` inside the room.** The light probes fill the space that holds the camera.
+- **Give door planes their own origin.** The door label hangs at the origin of `d_N`, so set it to the centre of the plane.
+
 ---
 
 ## Coordinate system (Blender → Babylon)

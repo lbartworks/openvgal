@@ -1,7 +1,7 @@
 <img width="1234" height="653" alt="An OpenVGal gallery with the viewer controls" src="docs/images/hero.jpg" />
 
 
-# OpenVGal v5.7.0
+# OpenVGal v5.8.0
 
 OpenVGal turns your image folders into a walkable 3D art gallery that runs in any web browser, built on [Babylon.js](https://www.babylonjs.com/). Drop your folders into [openvgal.com/create](https://openvgal.com/create), build, and either download a self-contained gallery you can host anywhere or publish it on [openvgal.com](https://openvgal.com) with a permanent link. The engine is free and MIT-licensed. Optional hosted plans from $9/month. Exported galleries contain no tracking. Version 5 brings a new, lighter viewer interface with an artwork info sheet and an on-screen joystick, built on the baked lighting introduced in version 4.
 
@@ -180,6 +180,12 @@ window.addEventListener('openvgal:gallery-built', () => {
 
 ## Changelog
 
+**v5.8 (December 2026)**
+- Bounced light: the load-time bake now adds one bounce of indirect light, so walls, ceilings and corners pick up light from the surfaces around them. On by default; add `?gi=0` to the address to turn it off
+- Exact ambient occlusion, cleaner corners and dithered lightmaps without colour bands
+- The "Setting up lights" bar follows the real progress of the bake
+- Smaller, lighter templates, with fewer lightmaps
+
 **v5.7 (December 2026)**
 - Shrink to fit in 1 room: an optional generator setting that hangs each folder in a single room, scaling artworks down when they would not otherwise fit
 
@@ -308,7 +314,7 @@ window.addEventListener('openvgal:gallery-built', () => {
 Yes. MIT license. No restrictions on how you use the generated galleries.
 
 **Can I add shadows or baked lighting?**
-Yes — as of v4 template galleries bake their own lighting. When a room loads, the viewer computes soft shadows, ambient, and the template's light fixtures into per-surface lightmaps and freezes the result, so you get grounded, shadowed lighting with no setup. If you want fully custom baked lighting, you can still design halls in Blender, bake your own textures, and load them as complete GLB files via the `resource` field in `building_v2.json` — the viewer renders those exactly as authored without re-baking.
+Yes — as of v4 template galleries bake their own lighting. When a room loads, the viewer computes soft shadows, ambient, bounced light, and the template's light fixtures into per-surface lightmaps and freezes the result, so you get grounded, shadowed lighting with no setup. If you want fully custom baked lighting, you can still design halls in Blender, bake your own textures, and load them as complete GLB files via the `resource` field in `building_v2.json` — the viewer renders those exactly as authored without re-baking.
 
 **Does it work on mobile?**
 Yes. Touch devices are detected automatically. Navigation uses touch controls instead of keyboard/mouse.

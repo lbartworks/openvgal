@@ -39,7 +39,7 @@ OpenVGAL keeps the "free at runtime" win of baking and the "just author it in th
 The move:
 
 1. Read the lights the template author placed as **named markers** in the GLB.
-2. **Bake** their full contribution — cone falloff, area-light softness, cast shadows, ambient, ambient occlusion — into a per-surface **lightmap texture**, computed on the GPU via render-to-texture.
+2. **Bake** their full contribution — cone falloff, area-light softness, cast shadows, ambient, ambient occlusion, one bounce of indirect light — into a per-surface **lightmap texture**, computed on the GPU via render-to-texture.
 3. **Disable every runtime light** and **freeze** the materials. From this point the room draws as `albedo × baked lightmap` — a plain texture multiply, no lights in the shader at all.
 
 The result costs essentially **nothing per frame** (the expensive Babylon shadow/area-light paths are gone), ships **no baked textures in the GLB** (they're generated on the client), and stays **fully data-driven** — the same template bakes differently per style because the bake reads the style's markers at load, with no re-export. The trade is a few seconds of work at load, behind the *"Setting up lights"* progress bar.
@@ -66,9 +66,13 @@ Every bakeable mesh carries a second UV channel (**UV2**) laid out as a lightmap
 
 Rather than loop every light inside one shader (which the light-count ceiling limits, and which can't fold in per-light shadows cleanly), the bake runs **one render pass per light** into a ping-pong pair of buffers: each pass reads the running total, adds this light's contribution × its shadow term, and writes the new total. Because it's additive and offline-to-the-frame, there is **no practical light ceiling** — a room's budget is `BAKE_MAX_LIGHTS` samples, not Babylon's 14. Hemispheric ambient (darkened by AO) seeds the first pass.
 
-### 4. Disable, freeze, done
+### 4. Add the bounced light
 
-After accumulation each mesh's display material is pointed at its finished lightmap and frozen; the runtime lights are disabled. The room is now static texture data.
+With the direct light in place, one bounce of indirect light is measured from the baked room and added to every lightmap (see [Indirect light](#indirect-light)).
+
+### 5. Disable, freeze, done
+
+After that each mesh's display material is pointed at its finished lightmap and frozen; the runtime lights are disabled. The room is now static texture data.
 
 ---
 
@@ -108,16 +112,36 @@ Thin decorative planes — wall plaques (`lbl_plaque_`) and the 3D door labels (
 
 ## Ambient occlusion
 
-Depth maps see the room from each *light's* side, but not the soft contact darkening in corners, along skirting, or under a bench — that comes from nearby geometry blocking *ambient*. For that the room is **voxelized into a coarse solid-occupancy grid** (packed as a flat-3D atlas in one 2D texture so a shader can sample it). Per surface texel, the AO pass **ray-marches a hemisphere of short rays** through that grid and darkens where nearby geometry blocks them. Because the grid includes interior objects, this produces **real contact shadows**, not flat fill. The AO is baked into a low-resolution per-mesh buffer (it's low-frequency) and folded into the ambient term on the first bake pass.
+Depth maps see the room from each *light's* side, but not the soft contact darkening in corners, along skirting, or under a bench — that comes from nearby geometry blocking *ambient*. For that, each surface texel sends a **hemisphere of short rays** against the room's real triangles (a bounding-volume tree stored in textures) and darkens where nearby geometry blocks them. The room is also voxelized into a coarse solid-occupancy grid, which places the light probes, backs up the shadow maps, and replaces the exact rays on devices without float textures. Because interior objects are included, this produces **real contact shadows**, not flat fill. The AO is baked into a low-resolution per-mesh buffer (it's low-frequency) and folded into the ambient term on the first bake pass.
+
+---
+
+## Indirect light
+
+Direct light alone leaves everything outside a lamp's cone to the flat ambient. Real walls and floors also light each other, so the bake adds **one bounce** of indirect light, on by default:
+
+1. **Probes.** A grid of points is placed in the air of the room the visitor starts in (every 1.25 m, wider in large rooms, at most 768; 1.75 m and 384 on touch devices).
+2. **Capture.** Each probe renders the freshly baked room into a tiny cube map and stores it as L1 spherical harmonics: how much light arrives from each side. Artworks and glowing fixtures are not captured.
+3. **Gather.** Each lightmap texel blends the probes around it. A ray through the room's real triangles checks that a probe is visible from the texel, so light does not leak through walls. This runs at half the lightmap's resolution and is then upsampled.
+
+A texel that sees mostly the *backs* of faces is treated as buried inside geometry and gets no indirect light. Small objects under about 1 m are ignored in that test, because benches and light tracks are often not closed. See [Creating Custom Templates](creating-templates.md#bounced-light) for what this asks of a template.
+
+| URL parameter | Effect |
+|---|---|
+| `gi=0` | No indirect light |
+| `gi=1` | One bounce (the default) |
+| `gi=2`, `gi=3` | More bounces: brighter, and slower to load |
+| `gidebug=1` | Shows the indirect light alone |
 
 ---
 
 ## Cost, trade-offs, and limits
 
-- **Load-time cost.** The bake blocks for a few seconds on room entry (depth maps → AO grid → AO march → per-light accumulation), paced across frames behind the *"Setting up lights"* bar so it animates instead of freezing. On revisit the geometry-only steps are cached; only the lightmap contents are refilled.
+- **Load-time cost.** The bake blocks for a few seconds on room entry (depth maps → AO grid → AO rays → per-light accumulation → indirect light), paced across frames behind the *"Setting up lights"* bar so it animates instead of freezing. On revisit the geometry-only steps are cached; only the lightmap contents are refilled.
 - **Runtime cost.** Near zero. No runtime lights, no per-frame shadows, frozen materials, one texture multiply.
 - **Static only.** The bake assumes nothing moves. This is a gallery — it doesn't. Anything that *must* be dynamic has to stay a live Babylon light, outside the baked set.
 - **Requires half-float render targets.** Without them the bake aborts (and logs); the room falls back to whatever unbaked lighting remains.
+- **Indirect light is optional.** It also needs float textures. Without them that step is skipped, a warning is logged, and the room keeps its direct light and ambient, so it looks darker.
 - **Budgeted.** A very light-heavy room coarsens its fixture sample grids before it drops any light, and only drops lights (loudly) past the hard `BAKE_MAX_LIGHTS` ceiling.
 
 After the bake, [`freezeGalleryMaterials()`](../site/openvgal-lighting.js) freezes the `BJS_` node materials. This must happen **after** the bake — freezing earlier locks in the wrong shader state and the lighting won't take.
