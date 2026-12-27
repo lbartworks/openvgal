@@ -353,19 +353,106 @@ var plaque_builder = function(name, item_position, item_size, vector, metadata, 
 	plaquePlane.parent = plaquesRoot;
 }
 
-// The frame (or mount) box behind one artwork, at the position of the base vector with
-// the plane's rotation. Shared by item_builder and the placement mode's frame rebuild.
-var frame_box = function(name, item_position, item_size, vector, frame_margin, scene){
-	let box = BABYLON.MeshBuilder.CreateBox(name, {
-		size: 1,
-		updatable: true
-	}, scene);
+// The frame (or mount) behind one artwork, at the position of the base vector with the
+// plane's rotation. Shared by item_builder and the placement mode's frame rebuild.
+// frame_width: rim on each side; mat_width: passepartout between rim and artwork. The panel
+// behind mat and artwork is recessed, so the rim stands in front of the picture; without
+// a rim the whole mount ends at that depth. Sizes in metres. Every face is a quad with its own 4 vertices, and its
+// UV2 holds its size in metres until pack_frame_uv2 lays the merged mesh out.
+var FRAME_MAT_RECESS = 0.02;
+// Artwork plane distance from the wall: 3 mm in front of the recessed panel, which is at
+// item_separation - 0.001 - FRAME_MAT_RECESS.
+var ART_WALL_OFFSET = 0.032;
+var frame_box = function(name, item_position, item_size, vector, frame_width, mat_width, scene){
+	const data = new BABYLON.VertexData();
+	data.positions = []; data.normals = []; data.indices = []; data.uvs = []; data.uvs2 = [];
 
+	// Corner p, edges u and v (axis-aligned); the visible side is the one u x v points to.
+	function quad(p, u, v){
+		const n = data.positions.length / 3;
+		const normal = BABYLON.Vector3.Cross(u, v).normalize();
+		[p, p.add(u), p.add(u).add(v), p.add(v)].forEach(c => {
+			data.positions.push(c.x, c.y, c.z);
+			data.normals.push(normal.x, normal.y, normal.z);
+		});
+		data.indices.push(n, n+2, n+1, n, n+3, n+2);
+		data.uvs.push(0,0, 1,0, 1,1, 0,1);
+		data.uvs2.push(0,0, u.length(),0, u.length(),v.length(), 0,v.length());
+	}
+	const V = (x, y, z) => new BABYLON.Vector3(x, y, z);
+	// Rectangle of half size (x, y) facing the room at depth z.
+	const face = (x, y, z) => quad(V(-x, -y, z), V(2*x, 0, 0), V(0, 2*y, 0));
+	// Four walls around that rectangle from depth z0 to z1, facing out (dir 1) or in (dir -1).
+	function walls(x, y, z0, z1, dir){
+		const d = V(0, 0, z1 - z0);
+		quad(V( dir*x, -y, z0), V(0, 2*y, 0), d);
+		quad(V(-dir*x,  y, z0), V(0, -2*y, 0), d);
+		quad(V( x,  dir*y, z0), V(-2*x, 0, 0), d);
+		quad(V(-x, -dir*y, z0), V(2*x, 0, 0), d);
+	}
+
+	const front = item_separation/2 - (frame_width > 0 ? 0 : FRAME_MAT_RECESS);
+	const x = item_size.width/2 + mat_width + frame_width;
+	const y = item_size.height/2 + mat_width + frame_width;
+	walls(x, y, -item_separation/2, front, 1);
+	if (frame_width > 0){
+		const ix = x - frame_width, iy = y - frame_width, w = frame_width;
+		quad(V(-x, -y, front), V(2*x, 0, 0), V(0, w, 0));
+		quad(V(-x, iy, front), V(2*x, 0, 0), V(0, w, 0));
+		quad(V(-x, -iy, front), V(w, 0, 0), V(0, 2*iy, 0));
+		quad(V(ix, -iy, front), V(w, 0, 0), V(0, 2*iy, 0));
+		walls(ix, iy, front - FRAME_MAT_RECESS, front, -1);
+		face(ix, iy, front - FRAME_MAT_RECESS);
+	} else {
+		face(x, y, front);
+	}
+
+	const box = new BABYLON.Mesh(name, scene);
+	data.applyToMesh(box, true);
 	box.position = new BABYLON.Vector3(item_position.x, item_position.y, item_position.z).add(vector.scale(item_separation/2-0.001));
 	// Full-circle yaw so frames orient correctly on walls at any angle, not only N/S/E/W.
 	box.rotate(BABYLON.Axis.Y, Math.atan2(vector.x, vector.z), BABYLON.Space.LOCAL);
-	box.scaling = new BABYLON.Vector3(item_size.width+frame_margin, item_size.height+frame_margin, item_separation);
 	return box;
+}
+
+// Lays the merged frames' quads out in one 0..1 UV2 square, so the lightmap bake lights the
+// frames like any other mesh. Quads sit in rows, tallest first, at one common scale.
+function pack_frame_uv2(mesh){
+	const GAP = 0.0625;	// metres between quads: 2 texels at the bake's 32 px/m
+	const MIN = 0.09;	// thin sides are stretched to about 3 texels
+	const uv = mesh.getVerticesData(BABYLON.VertexBuffer.UV2Kind);
+	const quads = [];
+	let area = 0, side = 0;
+	for (let i = 0; i < uv.length; i += 8){
+		const w = uv[i+4], h = uv[i+5];	// third corner = the quad's size
+		const q = { i: i, turned: h > w, w: Math.max(w, h, MIN) + GAP, h: Math.max(Math.min(w, h), MIN) + GAP };
+		quads.push(q);
+		area += q.w * q.h;
+		side = Math.max(side, q.w);
+	}
+	quads.sort((a, b) => b.h - a.h || b.w - a.w);
+
+	function fits(size){
+		let x = 0, y = 0, row = 0;
+		for (const q of quads){
+			if (x + q.w > size){ x = 0; y += row; row = 0; }
+			if (y + q.h > size) return false;
+			q.x = x; q.y = y;
+			x += q.w;
+			row = Math.max(row, q.h);
+		}
+		return true;
+	}
+	side = Math.max(side, Math.sqrt(area)) * 1.0001;
+	while (!fits(side)) side *= 1.03;
+
+	quads.forEach(q => {
+		const x0 = (q.x + GAP/2) / side, x1 = (q.x + q.w - GAP/2) / side;
+		const y0 = (q.y + GAP/2) / side, y1 = (q.y + q.h - GAP/2) / side;
+		const corners = q.turned ? [x0,y0, x0,y1, x1,y1, x1,y0] : [x0,y0, x1,y0, x1,y1, x0,y1];
+		for (let k = 0; k < 8; k++) uv[q.i + k] = corners[k];
+	});
+	mesh.setVerticesData(BABYLON.VertexBuffer.UV2Kind, uv);
 }
 
 // A text panel (metadata.panel, docs/gallery-json.md § Text panels) hangs as bare
@@ -406,7 +493,7 @@ var item_builder= function(name, item_position, item_size, vector, material,scen
 	
 	
 	//the position is shifted away from the wall in the direction of the item vector (normal)
-	item.position=new BABYLON.Vector3(item_position.x, item_position.y, item_position.z).add(vector.scale(bare ? PANEL_WALL_OFFSET : 3*item_separation/2));
+	item.position=new BABYLON.Vector3(item_position.x, item_position.y, item_position.z).add(vector.scale(bare ? PANEL_WALL_OFFSET : ART_WALL_OFFSET));
 	item.checkCollisions= true;
 	if (material!=  undefined){
 		item.material=material;
@@ -417,7 +504,7 @@ var item_builder= function(name, item_position, item_size, vector, material,scen
 
 
 
-	let item2 = frame_box("box" + name, item_position, item_size, vector, frame_margin, scene);
+	let item2 = frame_box("box" + name, item_position, item_size, vector, frame_margin/2, 0, scene);
 
 
 	//check if the mesh that merges all the frames is already created
@@ -652,6 +739,7 @@ function populate_template(config_file, room_name,scene){
 		let framesMesh=scene.getMeshByName("frames");	// absent when every item is a text panel
 		if (framesMesh) {
 			framesMesh.createNormals(true);
+			pack_frame_uv2(framesMesh);
 			framesMesh.material=BJS_materials["frames"];
 			framesMesh.alwaysSelectAsActiveMesh=true;
 		}

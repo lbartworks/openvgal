@@ -16,7 +16,7 @@
 
 	var SCENE_M_PER_CM = 2.5 / 120;	// mirror of populate_template
 	var MIN_CM = 20, MAX_CM = 250;	// longest-edge clamp
-	var ART_OFFSET = 3 * item_separation / 2;	// artwork plane distance from its location
+	var ART_OFFSET = typeof ART_WALL_OFFSET !== 'undefined' ? ART_WALL_OFFSET : 3 * item_separation / 2;	// artwork plane distance from its location
 	var PANEL_OFFSET = typeof PANEL_WALL_OFFSET !== 'undefined' ? PANEL_WALL_OFFSET : 0.01;	// text panels hang bare
 
 	var original = null;	// manifest as it was when the mode started
@@ -163,7 +163,7 @@
 		var framed = room.arts.filter(function (a) { return !a.panel; });
 		if (!framed.length) return;
 		var boxes = framed.map(function (a) {
-			return frame_box('placement_box', a.loc, { width: sceneW(a), height: sceneH(a) }, a.normal.clone(), room.frameMargin, scene);
+			return frame_box('placement_box', a.loc, { width: sceneW(a), height: sceneH(a) }, a.normal.clone(), room.frameMargin/2, 0, scene);
 		});
 		var merged = BABYLON.Mesh.MergeMeshes(boxes, true);
 		BABYLON.VertexData.ExtractFromMesh(merged).applyToMesh(room.framesMesh);

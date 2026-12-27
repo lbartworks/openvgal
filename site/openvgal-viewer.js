@@ -231,14 +231,19 @@
 		return mat;
 	}
 
-	// Loads a node material and sets its "Main color" input (wired to the PBR block's
-	// baseColor) from a "#rrggbb" string. The picker gives sRGB; baseColor is linear.
-	async function loadTintedMaterial(name, file, hex, scene) {
-		const mat = await loadNodeMaterial(name, materials_folder + '/' + file + '.json', scene);
-		const block = mat.getBlockByName("Main color");
-		if (block && typeof hex === 'string' && /^#[0-9a-f]{6}$/i.test(hex)) {
-			block.value = BABYLON.Color3.FromHexString(hex).toLinearSpace();
-		}
+	// Plain PBR (not a node material) so the lightmap bake can read the colour.
+	// The picker gives sRGB; albedoColor is linear. The boost (about 1.25x on screen) keeps
+	// a white frame brighter than the white wall lit by the same light.
+	const FRAME_BOOST = 1.6;
+	function createFrameMaterial(hex, scene) {
+		const mat = new BABYLON.PBRMaterial('rframes', scene);
+		mat.albedoColor = (typeof hex === 'string' && /^#[0-9a-f]{6}$/i.test(hex))
+			? BABYLON.Color3.FromHexString(hex).toLinearSpace()
+			: new BABYLON.Color3(0.95, 0.95, 0.95);
+		mat.albedoColor.scaleInPlace(FRAME_BOOST);
+		mat.metallic = 0.2;
+		mat.roughness = 0.5;
+		mat.maxSimultaneousLights = max_lights;
 		return mat;
 	}
 
@@ -632,12 +637,10 @@
 
 							}
 
-							// Frames get their own instance of the frame material, so their tint
-							// never reaches template meshes that share it.
+							// Frames have their own material, so their tint never reaches template meshes.
 							const technical = config_file_content["Technical"] || {};
 							if (BJS_materials["frames"]==undefined){
-								BJS_materials["frames"] = await loadTintedMaterial('rframes', frame_material, technical.frame_color, scene);
-								console.log("material frames loaded");
+								BJS_materials["frames"] = createFrameMaterial(technical.frame_color, scene);
 							}
 							if (BJS_materials["BJS_black_metal"]==undefined){
 								BJS_materials["BJS_black_metal"] = await loadNodeMaterial('rBJS_black_metal', materials_folder + '/BJS_black_metal.json', scene);
