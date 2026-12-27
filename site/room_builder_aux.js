@@ -593,6 +593,23 @@ var artwork_texture = function(url, material, scene, onLoaded, alpha){
 	img.src = url;
 };
 
+// Models that would overlap are slid apart sideways, in manifest order; walls are not checked.
+const MODEL_GAP_M = 0.3;
+
+// Smallest slide along the unit direction (dx, dz) that takes the box clear of every
+// placed box: 0 if it already is. Boxes are {min, max} vectors; only x and z count.
+function _modelSlide(box, placed, dx, dz) {
+	var slides = [0];
+	placed.forEach(function (p) {
+		if (Math.abs(dx) > 0.01) slides.push((p.max.x + MODEL_GAP_M - box.min.x) / dx, (p.min.x - MODEL_GAP_M - box.max.x) / dx);
+		if (Math.abs(dz) > 0.01) slides.push((p.max.z + MODEL_GAP_M - box.min.z) / dz, (p.min.z - MODEL_GAP_M - box.max.z) / dz);
+	});
+	slides.sort((a, b) => Math.abs(a) - Math.abs(b));
+	return slides.find(s => !placed.some(p =>
+		box.min.x + s * dx < p.max.x && box.max.x + s * dx > p.min.x &&
+		box.min.z + s * dz < p.max.z && box.max.z + s * dz > p.min.z)) || 0;
+}
+
 // Manifest "3dfile" items: a GLB placed like an image (location + vector, optional
 // uniform scale), standing on the floor whatever its location z. A resource starting
 // with "/" loads from the gallery's own folder, like images ("/gallery1/bust.glb");
@@ -604,7 +621,7 @@ async function load_models(config_file, room_name, scene) {
 	var gallery = config_file[room_name];
 	var names = Object.keys(gallery).filter(key => gallery[key]["resource_type"] == "3dfile");
 	var library = ((typeof cdn_base !== 'undefined' && cdn_base) ? cdn_base : openvgal_location) + '/models/';
-	await Promise.all(names.map(async function (name) {
+	var models = await Promise.all(names.map(async function (name) {
 		var item = gallery[name];
 		var res = String(item["resource"] || '');
 		var url = res.startsWith('/') ? window.resolveImageUrl(res) : library + res;
@@ -636,17 +653,28 @@ async function load_models(config_file, room_name, scene) {
 		holder.computeWorldMatrix(true);
 		holder.getChildMeshes(false).forEach(m => m.computeWorldMatrix(true));
 		var bounds = holder.getHierarchyBoundingVectors(true);
-		var lift = -bounds.min.y;   // snap the model's lowest point to the floor
-		holder.position.y += lift;
+		return { name: name, holder: holder, bounds: bounds };
+	}));
+
+	var placed = [];
+	models.filter(Boolean).forEach(function (model) {
+		var name = model.name, holder = model.holder, bounds = model.bounds;
+		var dx = Math.cos(holder.rotation.y), dz = -Math.sin(holder.rotation.y);   // the model's own sideways
+		var slide = _modelSlide(bounds, placed, dx, dz);
+		var shift = new BABYLON.Vector3(slide * dx, -bounds.min.y, slide * dz);   // y: lowest point to the floor
+		holder.position.addInPlace(shift);
+		bounds.min.addInPlace(shift);
+		bounds.max.addInPlace(shift);
+		placed.push(bounds);
+		if (slide) console.warn('[openvgal] model "' + name + '" overlapped another one, moved ' + Math.abs(slide).toFixed(2) + ' m sideways');
 
 		// visitors collide with one invisible box around the model, not its triangles
 		var size = bounds.max.subtract(bounds.min);
 		var collider = BABYLON.MeshBuilder.CreateBox('col_model_' + name, { width: size.x, height: size.y, depth: size.z }, scene);
 		collider.position = bounds.min.add(bounds.max).scale(0.5);
-		collider.position.y += lift;
 		collider.isVisible = false;
 		collider.metadata = { ovgal_model: name, ovgal_collider: true };
-	}));
+	});
 }
 
 function populate_template(config_file, room_name,scene){
