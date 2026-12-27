@@ -113,6 +113,26 @@
       "glbs": {
         "nopannels": "T_nopannels_space_B.glb"
       }
+    },
+    "windows": {
+      "name": "Windows",
+      "description": "Bright hall with a window front and garden view",
+      "thumbnail": "windows_thumb.jpg",
+      "root": "T_root_elegant_B.glb",
+      "rootDoors": 6,
+      "glbs": {
+        "pannels": "T_pannels_windows_B.glb"
+      }
+    },
+    "ibiza": {
+      "name": "Ibiza",
+      "description": "White plaster, juniper beams, blue doors and sea views",
+      "thumbnail": "ibiza_thumb.jpg",
+      "root": "T_root_ibiza_B.glb",
+      "rootDoors": 8,
+      "glbs": {
+        "nopannels": "T_nopannels_ibiza_B.glb"
+      }
     }
   }
 }
