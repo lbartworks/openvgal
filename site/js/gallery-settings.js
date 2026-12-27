@@ -14,6 +14,7 @@ var GallerySettings = (function() {
   var _music = null; // the chosen File; exported as music.mp3
   var _state = {
     show_plaques: false,
+    titles_on_wall: false,
     show_frames: true,
     // #f9f9f9 is the frame material's own base color (linear 0.95), so the default
     // looks exactly as frames did before the picker existed.
@@ -194,6 +195,9 @@ var GallerySettings = (function() {
     section.appendChild(_toggleRow('gs-show-plaques', 'show_plaques',
       'Show artwork plaques',
       'Display title and subtitle labels below each artwork'));
+    section.appendChild(_toggleRow('gs-titles-on-wall', 'titles_on_wall',
+      'Gallery titles on the wall',
+      'Write each title above its door instead of floating in the doorway'));
     section.appendChild(_framesGroup());
     section.appendChild(_toggleRow('gs-skip-hub', 'skip_hub',
       'Skip the entrance hall',
@@ -355,6 +359,7 @@ var GallerySettings = (function() {
   function getValues() {
     return {
       show_plaques: _state.show_plaques,
+      titles_on_wall: _state.titles_on_wall,
       show_frames: _state.show_frames,
       frame_color: _state.frame_color,
       skip_hub: _state.skip_hub,

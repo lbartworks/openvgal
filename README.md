@@ -1,7 +1,7 @@
 <img width="1234" height="653" alt="An OpenVGal gallery with the viewer controls" src="docs/images/hero.jpg" />
 
 
-# OpenVGal v5.8.3
+# OpenVGal v5.9.0
 
 OpenVGal turns your image folders into a walkable 3D art gallery that runs in any web browser, built on [Babylon.js](https://www.babylonjs.com/). Drop your folders into [openvgal.com/create](https://openvgal.com/create), build, and either download a self-contained gallery you can host anywhere or publish it on [openvgal.com](https://openvgal.com) with a permanent link. The engine is free and MIT-licensed. Optional hosted plans from $9/month. Exported galleries contain no tracking. Version 5 brings a new, lighter viewer interface with an artwork info sheet and an on-screen joystick, built on the baked lighting introduced in version 4.
 
@@ -179,6 +179,9 @@ window.addEventListener('openvgal:gallery-built', () => {
 ---
 
 ## Changelog
+
+**v5.9 (December 2026)**
+- Gallery titles on the wall: an optional generator setting that writes each title above its door, clear of trim and exit signs, instead of floating in the doorway
 
 **v5.8 (December 2026)**
 - Bounced light: the load-time bake now adds one bounce of indirect light, so walls, ceilings and corners pick up light from the surfaces around them. On by default; add `?gi=0` to the address to turn it off

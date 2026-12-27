@@ -26,7 +26,8 @@ var door_width=function(mesh, normal){
 	return max - min;
 }
 
-var text3D_builder=function(name, item_position, vector, parent, scene, maxWidth){
+// flat: thin unlit lettering for a wall instead of the solid 3D text. Returns the label mesh.
+var text3D_builder=function(name, item_position, vector, parent, scene, maxWidth, flat){
 	if (typeof fontContent === 'undefined' || !fontContent) return;	//font failed to load: skip the label
 	const north_vector=new BABYLON.Vector3(0, 0, 1);
 	var maxLength = maxWidth > 0 ? maxWidth * 0.9 : 1.3;
@@ -36,15 +37,14 @@ var text3D_builder=function(name, item_position, vector, parent, scene, maxWidth
 
 	//the label font lacks a glyph (e.g. CJK): draw it on a canvas plane instead
 	if (Array.from(texto).some(function(c){ return !fontContent.glyphs[c]; })) {
-		canvasLabel_builder(texto, maxLength, item_position, vector, parent, scene);
-		return;
+		return canvasLabel_builder(texto, maxLength, item_position, vector, parent, scene, flat);
 	}
 
 	var makeLine = function(t){
 		return BABYLON.MeshBuilder.CreateText("T_" + texto, t, fontContent, {
 			size: 0.2,
 			resolution: 5,
-			depth: 0.075,
+			depth: flat ? 0.01 : 0.075,
 			sideOrientation:2 }, scene);
 	};
 	// text runs along local X
@@ -100,9 +100,16 @@ var text3D_builder=function(name, item_position, vector, parent, scene, maxWidth
 	myText.rotate(BABYLON.Axis.Y, angle  , BABYLON.Space.LOCAL);
 	
 	//assign material
-	myText.material = BJS_materials["BJS_black_metal"];
-
-
+	if (flat) {
+		myText.material = new BABYLON.StandardMaterial("T_mat_" + texto, scene);
+		myText.material.specularColor = new BABYLON.Color3(0, 0, 0);
+		myText.material.emissiveColor = new BABYLON.Color3(0.1, 0.1, 0.1);
+		myText.material.disableLighting = true;
+		myText.isPickable = false;
+	} else {
+		myText.material = BJS_materials["BJS_black_metal"];
+	}
+	return myText;
 }
 
 // Door label drawn with the system fonts, for names the 3D label font can't render.
@@ -110,7 +117,7 @@ var text3D_builder=function(name, item_position, vector, parent, scene, maxWidth
 // wide (split at the space nearest the middle, or the middle character when there is
 // no space), then scaled to fit. Unlit, so it stays readable once the bake turns the
 // runtime lights off; the T_ name keeps it out of the bake occluders.
-var canvasLabel_builder=function(texto, maxLength, item_position, vector, parent, scene){
+var canvasLabel_builder=function(texto, maxLength, item_position, vector, parent, scene, flat){
 	var EM_PX = 128, LINE_PX = Math.round(EM_PX * 0.26 / 0.2), PAD_PX = 8;
 	var pxToWorld = 0.2 / EM_PX;
 	var font = EM_PX + 'px system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Sans CJK SC", "PingFang SC", "Hiragino Sans", "Microsoft YaHei", "Malgun Gothic", sans-serif';
@@ -147,8 +154,13 @@ var canvasLabel_builder=function(texto, maxLength, item_position, vector, parent
 	dynTex.hasAlpha = true;
 
 	var mat = new BABYLON.StandardMaterial("T_mat_" + texto, scene);
-	mat.diffuseTexture = dynTex;
-	mat.emissiveTexture = dynTex;
+	if (flat) {	//letters as a stencil, so emissiveColor is the ink
+		mat.opacityTexture = dynTex;
+		mat.emissiveColor = new BABYLON.Color3(0.1, 0.1, 0.1);
+	} else {
+		mat.diffuseTexture = dynTex;
+		mat.emissiveTexture = dynTex;
+	}
 	mat.specularColor = new BABYLON.Color3(0, 0, 0);
 	mat.disableLighting = true;
 	mat.useAlphaFromDiffuseTexture = true;
@@ -180,6 +192,151 @@ var canvasLabel_builder=function(texto, maxLength, item_position, vector, parent
 	var angle = Math.acos(BABYLON.Vector3.Dot(new BABYLON.Vector3(0, 0, 1), vector));
 	if (BABYLON.Vector3.Cross(new BABYLON.Vector3(0, 0, 1), vector).y < 0) angle = -angle;
 	plane.rotate(BABYLON.Axis.Y, angle, BABYLON.Space.LOCAL);
+	return plane;
+}
+
+// Titles painted on the wall above the door (Technical.titles_on_wall).
+// Looks at the room geometry straight above a door, from the room side, and returns the
+// lowest patch of flat wall that fits a width x height title clear of trim, exit signs, etc,
+// shrinking the title if it has to: {position, scale, mesh, uv}, position in the door's
+// parent space. Null when there is none.
+var wall_spot_above_door=function(door, normal, width, height, scene){
+	var PAD = 0.07, GAP = 0.18, STEP = 0.03, REACH = 1.5, DEPTH = 0.6;	//GAP: clear wall between the title and the door, trim or sign below it
+	var n = new BABYLON.Vector3(normal.x, 0, normal.z).normalize();
+	var side = new BABYLON.Vector3(n.z, 0, -n.x);
+	var toParent = door.parent ? BABYLON.Matrix.Invert(door.parent.computeWorldMatrix(true)) : BABYLON.Matrix.Identity();
+	var dot = BABYLON.Vector3.Dot, transform = BABYLON.Vector3.TransformCoordinates;
+
+	door.computeWorldMatrix(true);
+	var corners = door.getBoundingInfo().boundingBox.vectorsWorld.map(function(v){ return transform(v, toParent); });
+	var center = corners.reduce(function(a, b){ return a.add(b); }, BABYLON.Vector3.Zero()).scale(1 / corners.length);
+	var top = Math.max.apply(null, corners.map(function(v){ return v.y; }));
+
+	//grid over the wall: x across the door, y up from its top, z towards the room
+	var left = -width / 2 - PAD;
+	var cols = Math.ceil((width + 2 * PAD) / STEP) + 1, rows = Math.ceil(REACH / STEP) + 1;
+	var front = new Array(cols * rows).fill(null);	//what the room sees at each grid point
+	var toGrid = toParent.multiply(BABYLON.Matrix.FromValues(
+		side.x, 0, n.x, 0,
+		0, 1, 0, 0,
+		side.z, 0, n.z, 0,
+		-dot(center, side), -top, -dot(center, n), 1));
+	var outside = function(a, b, c){	//triangle, or box when c is omitted
+		if (!c) c = a;
+		return Math.max(a.x, b.x, c.x) < left || Math.min(a.x, b.x, c.x) > -left
+			|| Math.max(a.y, b.y, c.y) < 0 || Math.min(a.y, b.y, c.y) > REACH
+			|| Math.max(a.z, b.z, c.z) < -DEPTH || Math.min(a.z, b.z, c.z) > DEPTH;
+	};
+
+	scene.meshes.forEach(function(mesh){
+		if (!mesh.isVisible || !mesh.isEnabled() || /^(d_|Occupancy_|door_title$)/.test(mesh.name)) return;
+		var matrix = mesh.computeWorldMatrix(true).multiply(toGrid);
+		var box = mesh.getBoundingInfo().boundingBox.vectorsWorld.map(function(v){ return transform(v, toGrid); });
+		if (outside(box.reduce(function(p, v){ return BABYLON.Vector3.Minimize(p, v); }), box.reduce(function(p, v){ return BABYLON.Vector3.Maximize(p, v); }))) return;
+		var positions = mesh.getVerticesData(BABYLON.VertexBuffer.PositionKind), indices = mesh.getIndices();
+		if (!positions || !indices) return;
+		var pts = [];
+		for (var i = 0; i < positions.length; i += 3) {
+			pts.push(transform(new BABYLON.Vector3(positions[i], positions[i + 1], positions[i + 2]), matrix));
+		}
+		for (var t = 0; t + 2 < indices.length; t += 3) {
+			var a = pts[indices[t]], b = pts[indices[t + 1]], c = pts[indices[t + 2]];
+			if (outside(a, b, c)) continue;
+			var area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+			if (Math.abs(area) < 1e-9) continue;	//seen edge-on
+			var c0 = Math.max(0, Math.ceil((Math.min(a.x, b.x, c.x) - left) / STEP - 1e-6));
+			var c1 = Math.min(cols - 1, Math.floor((Math.max(a.x, b.x, c.x) - left) / STEP + 1e-6));
+			var r0 = Math.max(0, Math.ceil(Math.min(a.y, b.y, c.y) / STEP - 1e-6));
+			var r1 = Math.min(rows - 1, Math.floor(Math.max(a.y, b.y, c.y) / STEP + 1e-6));
+			for (var r = r0; r <= r1; r++) for (var q = c0; q <= c1; q++) {
+				var x = left + q * STEP - a.x, y = r * STEP - a.y;
+				var wb = (x * (c.y - a.y) - (c.x - a.x) * y) / area;
+				var wc = ((b.x - a.x) * y - x * (b.y - a.y)) / area;
+				if (wb < -1e-6 || wc < -1e-6 || wb + wc > 1 + 1e-6) continue;
+				var z = a.z + wb * (b.z - a.z) + wc * (c.z - a.z);
+				var seen = front[r * cols + q];
+				if (Math.abs(z) <= DEPTH && (!seen || z > seen.z)) front[r * cols + q] = {z: z, mesh: mesh, t: t, wb: wb, wc: wc};
+			}
+		}
+	});
+
+	//lowest flat patch; at each size the second tolerance accepts gently curved walls
+	var tries = [[1, 0.015], [1, 0.06], [0.8, 0.015], [0.8, 0.06], [0.6, 0.015], [0.6, 0.06]];
+	for (var k = 0; k < tries.length; k++) {
+		var scale = tries[k][0];
+		var need = Math.ceil((height * scale + GAP + PAD) / STEP) + 1;
+		var skip = Math.floor(width * (1 - scale) / 2 / STEP);	//columns a smaller title leaves free each side
+		for (var r = 0; r + need <= rows; r++) {
+			var patch = front.slice(r * cols, (r + need) * cols).filter(function(p, i){
+				return i % cols >= skip && i % cols < cols - skip;
+			});
+			if (patch.indexOf(null) >= 0) continue;
+			var lo = Infinity, hi = -Infinity;
+			patch.forEach(function(p){ lo = Math.min(lo, p.z); hi = Math.max(hi, p.z); });
+			if (hi - lo > tries[k][1]) continue;
+
+			var hit = front[(r + (need >> 1)) * cols + (cols >> 1)];
+			var uvs = hit.mesh.getVerticesData(BABYLON.VertexBuffer.UVKind), ids = hit.mesh.getIndices();
+			var uvAt = function(o){
+				return uvs[2 * ids[hit.t] + o] * (1 - hit.wb - hit.wc) + uvs[2 * ids[hit.t + 1] + o] * hit.wb + uvs[2 * ids[hit.t + 2] + o] * hit.wc;
+			};
+			var position = center.add(n.scale(hi + 0.012));
+			position.y = top + r * STEP + GAP + height * scale / 2;
+			return {position: position, scale: scale, mesh: hit.mesh, uv: uvs ? [uvAt(0), uvAt(1)] : null};
+		}
+	}
+	return null;
+}
+
+// Paint a wall title light or dark, whichever reads on the wall colour behind it.
+var ink_for_wall=async function(label, spot){
+	var wall = spot.mesh.material;
+	var rgb = null;
+	try {
+		var tex = (typeof _findAlbedoTexture === 'function') ? _findAlbedoTexture(wall) : null;
+		if (tex && spot.uv) {
+			await new Promise(function(resolve){ BABYLON.BaseTexture.WhenAllReady([tex], resolve); });
+			//a small mip is enough: each of its pixels already averages a piece of wall
+			var size = tex.getSize(), internal = tex.getInternalTexture();
+			var level = internal && internal.generateMipMaps ? Math.max(0, Math.floor(Math.log2(Math.min(size.width, size.height) / 64))) : 0;
+			var w = Math.max(1, size.width >> level), h = Math.max(1, size.height >> level);
+			var pixels = await tex.readPixels(0, level);
+			var wrap = function(v){ return v - Math.floor(v); };
+			var px = Math.min(w - 1, Math.floor(wrap(spot.uv[0] * (tex.uScale || 1) + (tex.uOffset || 0)) * w));
+			var py = Math.min(h - 1, Math.floor(wrap(spot.uv[1] * (tex.vScale || 1) + (tex.vOffset || 0)) * h));
+			var at = (py * w + px) * 4;
+			if (pixels) rgb = [pixels[at] / 255, pixels[at + 1] / 255, pixels[at + 2] / 255];
+		} else if (typeof _findAlbedoColor === 'function') {
+			var flat = _findAlbedoColor(wall);
+			if (flat) rgb = [flat.r, flat.g, flat.b];
+		}
+	} catch (e) {
+		console.warn("wall colour not readable, keeping the dark title", e);
+	}
+	if (!rgb || label.isDisposed()) return;
+	if (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2] < 0.45) label.material.emissiveColor = new BABYLON.Color3(0.88, 0.87, 0.84);
+}
+
+// Title of one door: on the wall above it when asked and there is room, floating otherwise.
+var door_title_builder=function(name, door, normal, onWall, scene){
+	var width = door_width(door, normal);
+	if (onWall) {
+		var label = text3D_builder(name, door.position, normal, door.parent, scene, width, true);
+		if (!label) return;
+		var box = label.getBoundingInfo();
+		var spot = wall_spot_above_door(door, normal, (box.maximum.x - box.minimum.x) * label.scaling.x,
+			(box.maximum.y - box.minimum.y) * label.scaling.y, scene);
+		if (spot) {
+			label.scaling.x *= spot.scale;
+			label.scaling.y *= spot.scale;
+			label.position = spot.position;
+			label.position.y -= (box.maximum.y + box.minimum.y) / 2 * label.scaling.y;
+			ink_for_wall(label, spot);
+			return;
+		}
+		label.dispose(false, true);
+	}
+	text3D_builder(name, door.position, normal, door.parent, scene, width);
 }
 
 // Artwork `metadata` is either "Title\nSubtitle" (legacy "ID #N " prefix stripped)
@@ -786,6 +943,7 @@ function populate_template(config_file, room_name,scene){
 	//locate doors in the json file
 	var renamed_doors=0;
 	var spare_doors=[];
+	var titled_doors=[];
 	dict_items=Object.keys(gallery).filter(key => gallery[key]["resource_type"]== "door");
 	max_doors=dict_items.length;
 	
@@ -807,15 +965,17 @@ function populate_template(config_file, room_name,scene){
 				normals = mesh.getVerticesData(BABYLON.VertexBuffer.NormalKind);
 				normal = new BABYLON.Vector3(normals[0], normals[1], normals[2]);
 
-				//put text
-				text3D_builder(dict_items[renamed_doors].replace("#", " "), mesh.position, normal, mesh.parent, scene, door_width(mesh, normal));
-				
+				titled_doors.push({name: dict_items[renamed_doors].replace("#", " "), mesh: mesh, normal: normal});
 			}
 			renamed_doors++;
 		}
 	});
 	// Disposed outside the loop: disposing mutates scene.meshes mid-iteration.
 	spare_doors.forEach((mesh) => mesh.dispose());
+
+	//put text (after the loop: wall titles need every wall to have its final material)
+	const titles_on_wall = config_file["Technical"]["titles_on_wall"] === true;
+	titled_doors.forEach((d) => door_title_builder(d.name, d.mesh, d.normal, titles_on_wall, scene));
 	
 	if (renamed_doors < max_doors){
 		console.log("ERROR: Some doors in the json are not present in the template");
