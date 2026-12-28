@@ -15,9 +15,13 @@
  * is what shipped galleries without their materials (4ecbd09).
  *
  * ---------------------------------------------------------------------------
- * Flavors (ADR-0008). The KERNEL is building_v2.json plus the user images, each
- * named `room/filename` — identical bytes and paths in every flavor, because
- * that is the cross-repo storage contract ({artist}/{hall}/{room}/{filename}).
+ * Flavors (ADR-0008). The KERNEL is building_v2.json plus the gallery's own
+ * files (images, 3D objects, music), each named `room/filename` — identical
+ * bytes and paths in every flavor, because that is the cross-repo storage
+ * contract ({artist}/{hall}/{room}/{filename}).
+ * The manifest decides which of them travel: every room entry whose resource
+ * starts with '/' is a file of this gallery, whatever its resource_type. Bare
+ * names (doors, templates, shared-library models) are not.
  * A flavor is a per-asset-family choice of bundle-or-reference:
  *
  *   flavor  images   engine+templates  materials   delivery
@@ -26,12 +30,14 @@
  *   cloud   bundled  referenced        referenced  handed to a parent/backend
  *
  * Entry order is part of the contract: it fixes the order of entries in the
- * produced ZIP, so changing it changes shipped bytes.
+ * produced ZIP, so changing it changes shipped bytes. Gallery files go:
+ * imagePaths as given, then paths found only in the manifest, then the music;
+ * each path once, at its first occurrence.
  * ---------------------------------------------------------------------------
  *
  * Entry shape returned by describe():
  *   path       destination inside the pack
- *   kind       'remote' | 'image' | 'inline'
+ *   kind       'remote' | 'image' | 'inline'  ('image' is any gallery file)
  *   url        (remote) absolute or caller-relative URL to fetch
  *   binary     (remote) true if the bytes must not be treated as text
  *   transform  (remote, optional) pure fn(text) -> text applied before writing
@@ -433,13 +439,35 @@
     });
   }
 
-  // The music file rides along as an image entry ('/music.mp3'): every caller
-  // already fetches those from the gallery's location (or its own file map).
+  // The gallery's own files named by the manifest. A leading '/' is the whole
+  // test: checking resource_type would drop the next file type from the pack.
+  function manifestPaths(config) {
+    var paths = [];
+    Object.keys(config || {}).forEach(function(roomName) {
+      var room = config[roomName];
+      if (roomName === 'Technical' || !room || typeof room !== 'object') return;
+      Object.keys(room).forEach(function(key) {
+        var resource = room[key] && room[key].resource;
+        if (typeof resource === 'string' && resource.charAt(0) === '/') paths.push(resource);
+      });
+    });
+    return paths;
+  }
+
+  // 3D objects and the music file ('/music.mp3') ride along as image entries:
+  // every caller already fetches those from the gallery's location (or its own
+  // file map).
   function imageEntries(imagePaths, config) {
-    var entries = imagePaths.map(imageEntry);
     var music = musicPath(config);
-    if (music) entries.push(imageEntry('/' + music));
-    return entries;
+    var seen = new Set();
+    return imagePaths
+      .concat(manifestPaths(config), music ? ['/' + music] : [])
+      .map(imageEntry)
+      .filter(function(entry) {
+        if (seen.has(entry.path)) return false;
+        seen.add(entry.path);
+        return true;
+      });
   }
 
   /**
@@ -448,7 +476,9 @@
    * @param {string} flavor  'full' | 'cdn' | 'cloud'
    * @param {object} opts
    *   config       {object}   building_v2.json contents (required)
-   *   imagePaths   {string[]} manifest-relative image paths, '/room/file.jpg'
+   *   imagePaths   {string[]} manifest-relative file paths, '/room/file.jpg'.
+   *                           They come first, in this order; files only the
+   *                           manifest names are added after them.
    *   catalog      {object}   parsed templates/catalog.json (required for 'full')
    *   styleConfig  {object}   optional hint: a catalog style entry already in
    *                           hand (the create flow's picker selection). When
