@@ -441,23 +441,83 @@ function openArtworkSheet(idx) {
 	if (pose) showSheet(pose.meta, pose.item);
 }
 
-// "3dfile" items: a click snaps the camera in front of the model, like an artwork,
-// aimed at the centre of its collider box, then opens its sheet.
+const MODEL_VIEW_MARGIN = 0.95;     // share of the free screen a model may fill
+const MODEL_VIEW_MAX_M = 40;
+const MODEL_WALL_CLEARANCE_M = 1.1; // the camera's collision radius (1) and a bit
+
+// Where the camera stands to show a model's whole collider box: { position, target }.
+// It keeps the artwork distance when the box fits there, and otherwise steps back
+// until it does, or until something solid is behind it.
+function modelPose(collider, front, camera) {
+	const centre = collider.getAbsolutePosition().clone();
+	const eyeY = Math.max(centre.y, 2.0);   // artwork eye height; looks down into low models
+	const corners = collider.getBoundingInfo().boundingBox.vectorsWorld;
+	const tanY = Math.tan(camera.fov / 2);
+	const tanX = tanY * scene.getEngine().getAspectRatio(camera);
+
+	// On phones the open sheet covers the bottom of the screen: fit above it.
+	// Screen heights run from -1 (bottom) to 1 (top).
+	const sheet = document.getElementById('ovg-sheet');
+	const phone = window.innerWidth <= 600;
+	const covered = phone && sheet && document.body.classList.contains('ovg-sheet-open');
+	const floorY = covered ? 1 - 2 * sheet.getBoundingClientRect().top / window.innerHeight : -1;
+	const middleY = (1 + floorY) / 2;
+
+	// aimY: screen height at which the box's centre is drawn
+	const pitchAt = (d, aimY) => Math.atan2(centre.y - eyeY, d) - Math.atan(aimY * tanY);
+	const fits = (d, aimY) => {
+		const pitch = pitchAt(d, aimY), cos = Math.cos(pitch), sin = Math.sin(pitch);
+		return corners.every(c => {
+			const dx = c.x - centre.x, dz = c.z - centre.z;
+			const ahead = d - (dx * front.x + dz * front.z);
+			const side = dx * front.z - dz * front.x;
+			const up = c.y - eyeY;
+			const depth = ahead * cos + up * sin;
+			if (depth <= camera.minZ) return false;
+			const x = side / (depth * tanX), y = (up * cos - ahead * sin) / (depth * tanY);
+			return Math.abs(x) <= MODEL_VIEW_MARGIN && Math.abs(y - middleY) <= MODEL_VIEW_MARGIN * (1 - middleY);
+		});
+	};
+
+	const base = phone ? 6 : 4;   // same as getArtworkPose
+	let distance = base, aimY = 0;
+	if (!fits(base, 0)) {
+		aimY = middleY;
+		while (distance < MODEL_VIEW_MAX_M && !fits(distance, aimY)) distance += 0.1;
+	}
+
+	const eye = new BABYLON.Vector3(centre.x, eyeY, centre.z);
+	const reach = distance > base ? distance + MODEL_WALL_CLEARANCE_M : distance;
+	const hit = scene.pickWithRay(new BABYLON.Ray(eye, front, reach), m =>
+		m !== collider && m.checkCollisions && m.isEnabled());
+	if (hit && hit.hit) {
+		// Too tight for the clearance: halfway between the box and the obstacle.
+		const face = Math.max(...corners.map(c => (c.x - centre.x) * front.x + (c.z - centre.z) * front.z));
+		distance = Math.max(hit.distance - MODEL_WALL_CLEARANCE_M, (face + hit.distance) / 2);
+	}
+
+	const position = eye.add(front.scale(distance));
+	const target = centre.clone();
+	if (aimY) target.y = eyeY + distance * Math.tan(pitchAt(distance, aimY));
+	return { position: position, target: target };
+}
+
+// "3dfile" items: a click opens the model's sheet and snaps the camera in front of
+// it, like an artwork, far enough back to show all of it.
 function CB_model_picked(name) {
 	const gallery = config_file_content && config_file_content[current_gallery];
 	const item = gallery && gallery[name];
 	if (!item) return;
+	if (item.metadata) showSheet(artworkMetadata(item), item);   // first: the pose clears the open sheet
 	const collider = scene.getMeshByName('col_model_' + name);
 	if (collider) {
 		const v = JSON.parse(item.vector || '[0,1]');
 		const front = new BABYLON.Vector3(v[0], 0, v[1]).normalize();
-		const target = collider.position.clone();
 		const camera = scene.activeCamera;
-		camera.position = target.add(front.scale(window.innerWidth > 600 ? 4 : 6));
-		camera.position.y = Math.max(target.y, 2.0);   // artwork eye height; looks down into low models
-		camera.setTarget(target);
+		const pose = modelPose(collider, front, camera);
+		camera.position = pose.position;
+		camera.setTarget(pose.target);
 	}
-	if (item.metadata) showSheet(artworkMetadata(item), item);
 }
 
 function showSheet(meta, item) {

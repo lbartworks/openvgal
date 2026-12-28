@@ -51,8 +51,10 @@ After **Download ZIP** (or the JSON-only download), the generator opens `/ready.
 A `.glb` dropped with a folder's images becomes a `3dfile` item in that folder's room.
 
 - **Screening:** the file must start with the binary glTF header. A broken one is listed with the rejected files.
+- **Size:** export the model at its real size, in metres. Don't enlarge it by eye.
 - **Measuring:** the generator loads the model once to read its footprint: width along its local x, depth along its front (local z).
-- **Placing:** the model takes a wall slot like an artwork as wide as it is. It stands on the floor in front of that slot, facing into the room, with 30 cm between its back and the wall (`MODEL_CLEARANCE_M`).
+- **Enlarging:** the model is drawn about 2.08 times its real size, like the pictures, and the factor goes into its [`scale`](gallery-json.md#3d-object-item-experimental). One that would then be wider than the largest room's widest wall slot gets the largest scale that fits. Doors and ceilings don't follow the factor: a 1.8 m statue is drawn 3.75 m high.
+- **Placing:** the model takes a wall slot like an artwork as wide as it is drawn. It stands on the floor in front of that slot, facing into the room, with 30 cm between its back and the wall (`MODEL_CLEARANCE_M`).
 - **Packing:** the file is copied into the ZIP next to the images and resolved the same way in the preview. The standard ZIP also carries `materials/studio.env`, which lights models.
 - **Customize:** a re-layout re-packs models with the images, so a template change carries them along.
 

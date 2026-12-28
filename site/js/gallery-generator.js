@@ -23,6 +23,11 @@ const MODEL_CLEARANCE_M = 0.3;
 
 // Viewer convention: 1 babylon m = 120/2.5 cm. Mirror of room_builder_aux.js SCENE_M_PER_CM.
 const SCENE_M_PER_CM = 2.5 / 120;
+// Pictures are drawn at SCENE_M_PER_CM, about 2.08 times real size. Models are
+// exported at real size in metres and enlarged by the same factor.
+const MODEL_ENLARGEMENT = 100 * SCENE_M_PER_CM;
+// Slack left when a model is held to its slot, so rounded sizes still fit a re-layout.
+const MODEL_FIT_SLACK_M = 0.01;
 // Default longest edge for new artworks; produces 2.5 babylon m at scale.
 const DEFAULT_LONGEST_CM = 120;
 
@@ -165,6 +170,40 @@ function placeItems(occupancies, items, assignments, minSpacing, itemHeight) {
   return { positions, vectors };
 }
 
+// The style's shapes that have wall slots, smallest first, with their occupancies.
+async function resolveShapes(catalog, styleKey, cdnBase, scriptBase) {
+  const style = catalog.styles && catalog.styles[styleKey];
+  if (!style) throw new Error('Unknown style: ' + styleKey);
+
+  const order = (catalog.selectionOrder || []).filter(function(s) {
+    return style.glbs && style.glbs[s];
+  });
+  if (order.length === 0) throw new Error('Style "' + styleKey + '" has no glbs matching selectionOrder');
+
+  // Pre-resolve occupancies for each shape (parallel).
+  const shapeOccs = {};
+  await Promise.all(order.map(async function(shape) {
+    shapeOccs[shape] = await getOccupanciesForShape(catalog, shape, styleKey, cdnBase, scriptBase);
+  }));
+  // Drop shapes without occupancies (e.g., no Occupancy_* meshes in the GLB).
+  const usableOrder = order.filter(function(s) { return shapeOccs[s] && shapeOccs[s].length > 0; });
+  if (usableOrder.length === 0) throw new Error('No usable occupancies for style ' + styleKey);
+  return { usableOrder: usableOrder, shapeOccs: shapeOccs };
+}
+
+// Turn measured model sizes into drawn sizes. A model that only the enlargement
+// makes wider than the largest room's widest slot gets the largest scale that
+// fits; one too wide at real size is left at real size.
+function enlargeModels(models, shapes) {
+  const largest = shapes.shapeOccs[shapes.usableOrder[shapes.usableOrder.length - 1]];
+  const widest = Math.max.apply(null, largest.map(function(o) { return o.width; })) - MODEL_FIT_SLACK_M;
+  models.forEach(function(it) {
+    it.modelScale = Math.max(1, Math.min(MODEL_ENLARGEMENT, widest / it.widthM));
+    it.widthM *= it.modelScale;
+    it.depthM *= it.modelScale;
+  });
+}
+
 /**
  * Pack items into one or more rooms using selectionOrder.
  * @param {Array}  items     – [{ widthM, ... }] in display order. Original ordering is preserved.
@@ -182,22 +221,8 @@ function placeItems(occupancies, items, assignments, minSpacing, itemHeight) {
 async function packIntoRooms(items, catalog, styleKey, settings, cdnBase, scriptBase) {
   const minSpacing = (settings && settings.minSpacing) || catalog.minSpacing || DEFAULTS.minSpacing;
   const itemHeight = (settings && settings.itemHeight) || DEFAULTS.itemHeight;
-  const style = catalog.styles && catalog.styles[styleKey];
-  if (!style) throw new Error('Unknown style: ' + styleKey);
-
-  const order = (catalog.selectionOrder || []).filter(function(s) {
-    return style.glbs && style.glbs[s];
-  });
-  if (order.length === 0) throw new Error('Style "' + styleKey + '" has no glbs matching selectionOrder');
-
-  // Pre-resolve occupancies for each shape (parallel).
-  const shapeOccs = {};
-  await Promise.all(order.map(async function(shape) {
-    shapeOccs[shape] = await getOccupanciesForShape(catalog, shape, styleKey, cdnBase, scriptBase);
-  }));
-  // Drop shapes without occupancies (e.g., no Occupancy_* meshes in the GLB).
-  const usableOrder = order.filter(function(s) { return shapeOccs[s] && shapeOccs[s].length > 0; });
-  if (usableOrder.length === 0) throw new Error('No usable occupancies for style ' + styleKey);
+  const { usableOrder, shapeOccs } = await resolveShapes(catalog, styleKey, cdnBase, scriptBase);
+  const style = catalog.styles[styleKey];
 
   // One room per gallery (folder): never overflow into chained rooms. The
   // smallest shape that fits at natural size wins; if none does, the largest
@@ -789,6 +814,9 @@ async function buildGalleryJSON(galleries, onProgress, styleConfig, options) {
     }
     if (items.length === 0) continue;
 
+    const models = items.filter(function(it) { return it.model; });
+    if (models.length > 0) enlargeModels(models, await resolveShapes(catalog, styleKey, cdnBase, scriptBase));
+
     const packSettings = Object.assign({}, settings, {
       oneRoomPerGallery: settings.one_room_per_gallery === true
     });
@@ -821,12 +849,13 @@ async function buildGalleryJSON(galleries, onProgress, styleConfig, options) {
         const scale = room.scale || 1;
         if (item.model) {
           // width/depth: footprint in cm (same unit as images), what a relayout re-packs by.
+          // scale: what the viewer applies to the file, enlargement included.
           building[galleryName][key] = {
             resource: resourcePath,
             resource_type: '3dfile',
             width: (item.widthM * scale / SCENE_M_PER_CM).toFixed(2),
             depth: (item.depthM * scale / SCENE_M_PER_CM).toFixed(2),
-            scale: scale === 1 ? '1' : String(parseFloat(scale.toFixed(4))),
+            scale: String(parseFloat((item.modelScale * scale).toFixed(4))),
             location: modelLocation(pos, vec, item.depthM * scale),
             vector: '[' + vec[0].toFixed(1) + ',' + vec[1].toFixed(1) + ']',
             metadata: title

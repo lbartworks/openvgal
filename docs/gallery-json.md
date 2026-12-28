@@ -113,9 +113,9 @@ A `.glb` model standing on the floor, such as a vitrine or a sculpture.
 "vitrine": {
   "resource": "/gallery1/vitrine_white.glb",
   "resource_type": "3dfile",
-  "width": "60.48",
-  "depth": "29.76",
-  "scale": "1",
+  "width": "125.00",
+  "depth": "62.00",
+  "scale": "2.0833",
   "location": "[4.0,-14.2,0.0]",
   "vector": "[0.0,1.0]",
   "metadata": "Vitrine\nTest exhibit"
@@ -127,15 +127,15 @@ A `.glb` model standing on the floor, such as a vitrine or a sculpture.
 | `resource` | Starting with `/`: from the gallery's own folders, like images. A bare file name loads from the shared model library (`models/` next to `templates/`). |
 | `location` | `[x, y, z]` as for artworks. `z` is ignored: the model always stands on the floor. |
 | `vector` | The direction the model's front faces. Its front is glTF +Z (Blender −Y). |
-| `scale` | Optional uniform scale, default `1`. |
-| `width`, `depth` | Footprint in cm, written by the generator. The viewer ignores them; a re-layout packs by them. |
+| `scale` | Optional uniform scale the viewer applies to the file, default `1` (1 m in the file is 1 scene metre). The generator writes `2.0833`, the factor pictures are drawn at (see [Sizes and units](#sizes-and-units)), times the room's shrink when one room per gallery shrinks everything to fit. A model that would then be wider than any wall gets the largest scale that fits. |
+| `width`, `depth` | Footprint in real centimetres, like a picture's `width`, written by the generator (smaller than the real object when its `scale` was reduced to fit). The viewer ignores them; a re-layout packs by them. |
 | `metadata` | One info box for the whole model, same format as artworks. |
 
 In the viewer:
 
 - The model loads with the room template, before the bake, so it casts baked shadows. It is not baked itself: its materials are lit by the studio environment (see [Lighting → Studio-lit objects](lighting.md#studio-lit-objects-ibl_--unlit_)).
 - Lights and cameras inside the GLB are dropped.
-- Visitors collide with one invisible box around the model. Clicking any part of it moves the camera in front of it at eye height and opens its info box.
+- Visitors collide with one invisible box around the model. Clicking any part of it opens its info box and moves the camera in front of it at eye height, far enough back to show all of it unless a wall or panel is in the way.
 - Leaving the room disposes the model with the rest of the room.
 
 Limits for now: only rooms built on a template show models. Placement mode shows them but cannot move them. Mesh names starting with `d_` would be taken for doors, and `BJS_` materials are swapped for the shared ones, as in templates.
@@ -148,6 +148,7 @@ Limits for now: only rooms built on a template show models. Placement mode shows
 
 - Default longest edge is **120 cm** (the "M" bucket). The Customize editor offers **S = 60**, **M = 120**, **L = 180**, plus a free slider capped at **250 cm**.
 - The viewer converts cm → Babylon scene metres with a single global factor of **`2.5 / 120`**. So a 120 cm artwork renders at the same on-screen size as the old 2.5 m default, and every other size scales proportionally.
+- 3D objects are modelled in metres, so the generator records the same enlargement in their `scale`: `100 × 2.5 / 120`, about 2.08. A 1 m sculpture is drawn as large as a 1 m picture. The viewer adds no factor of its own, so a gallery keeps the `scale` it was built with.
 - Aspect ratio is preserved from the source image; the editor sets the longest edge and derives the other dimension.
 
 > **Migrating pre-3.4 files:** older galleries stored `width`/`height` as normalized values (longest edge = `1.00`). Those render at ~2.5 cm in a 3.4+ viewer. Rescale them with the [migration tool](https://openvgal.com/tools/migrate-pre34.html).
