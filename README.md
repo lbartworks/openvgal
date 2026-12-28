@@ -3,11 +3,33 @@
 
 # OpenVGal v5.9.2
 
-OpenVGal turns your image folders into a walkable 3D art gallery that runs in any web browser, built on [Babylon.js](https://www.babylonjs.com/). Drop your folders into [openvgal.com/create](https://openvgal.com/create), build, and either download a self-contained gallery you can host anywhere or publish it on [openvgal.com](https://openvgal.com) with a permanent link. The engine is free and MIT-licensed. Optional hosted plans from $9/month. Exported galleries contain no tracking. Version 5 brings a new, lighter viewer interface with an artwork info sheet and an on-screen joystick, built on the baked lighting introduced in version 4.
+**OpenVGal is a 3D exhibition builder and hosting service for artists, galleries, schools and museums.** Drop folders of images into the [builder](https://openvgal.com/create) and each folder becomes a room, hung and lit automatically, that people walk through in any web browser. No code, no 3D skills, no install, and no account needed to build.
+
+Publish it at a permanent address on [openvgal.com](https://openvgal.com), or download it and host it yourself. The engine in this repository is open source under the MIT licence, so you can always take your gallery with you.
 
 **Website:** [openvgal.com](https://openvgal.com) &nbsp;|&nbsp; **Clone of this repository:** [demo.openvgal.com](https://demo.openvgal.com) &nbsp;|&nbsp; **Create a gallery:** [openvgal.com/create](https://openvgal.com/create) &nbsp;|&nbsp; **Live demo:** [nostromophoto.com/virtual/virtual.html](https://nostromophoto.com/virtual/virtual.html)
 
 ![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)
+
+## Features
+
+**In every gallery, free**
+- Eleven room styles: Classic, Dark, Elegant, Modern, School, Warm, Japan, Black & White, Space, Windows, Ibiza
+- Baked soft shadows and bounced light, on phones and ordinary laptops
+- Artwork at real sizes, in centimetres or inches
+- Titles, wall plaques, and up to five info fields such as price, edition or provenance
+- Text panels, background music, and a map of the rooms
+- Cinematic visit, and a recorder that makes a vertical clip for social networks
+- A ZIP you can host on any web server
+
+**With a hosted plan on openvgal.com**
+- A permanent address, and an artist page for your galleries
+- Move, resize and swap works by hand inside the room
+- Edit a live gallery without rebuilding it
+- Code to show the gallery on your own website
+- Visitor numbers and your own subdomain, on Studio
+
+See [pricing](https://openvgal.com/pricing).
 
 > [!TIP]
 > **OpenVGal is free and built by one person in the open.** If it is useful to you or your gallery, please consider sponsoring it. Sponsorship pays for new templates, features and fixes.
@@ -27,7 +49,7 @@ Looking back the changes in 4 years are massive. Version 1 required Python and m
 
 For the rest, the philosophy has not changed: **you own your gallery**. The output is plain HTML + JS files. There is no lock-in, and exported galleries contain no tracking. Put the files on any server and they just work.
 
-OpenVGal is MIT-licensed and developed in the open; [sponsorship](https://github.com/sponsors/lbartworks) funds that work. There is also optional paid hosting at [openvgal.com](https://openvgal.com), from $9/month, for people who want a permanent URL without running a server — separate from this, and never required to use it.
+OpenVGal is MIT-licensed and developed in the open. Hosting at [openvgal.com](https://openvgal.com) is optional: it runs this same engine and gives you a permanent URL without running a server. Together with [sponsorship](https://github.com/sponsors/lbartworks), it funds the work.
 
 ---
 
@@ -136,7 +158,7 @@ The main web application:
 ### cdn/
 
 Static assets served with CORS headers. CI builds `core/` at deploy time from `site/` files (viewer scripts, overlay, icons, Babylon.js).
-- `templates/` -- GLB room templates in three styles (Classic, Minimalist, Dark variants), style thumbnails, and `catalog.json` (shapes + selectionOrder + styles)
+- `templates/` -- GLB room templates in eleven styles (listed in [`catalog.json`](cdn/templates/catalog.json)), style thumbnails, and `catalog.json` itself (shapes + selectionOrder + styles)
 - `materials/` -- Babylon.js node material JSONs, PBR textures, logo, shadow
 - `core/` -- (built by CI, not in repo) Viewer scripts, overlay, icons, Babylon.js
 - `_headers` -- CORS configuration
