@@ -520,6 +520,27 @@ function CB_model_picked(name) {
 	}
 }
 
+// Adds text to el with its http(s) URLs as links. Gallery text is untrusted: text nodes
+// only, never innerHTML, and the full URL stays visible as the link text.
+function appendLinkedText(el, text) {
+	text.split(/(https?:\/\/[^\s<>"]+)/i).forEach((part, i) => {
+		if (i % 2 === 0) { el.append(part); return; }
+		// Punctuation after a URL belongs to the sentence; so does an unpaired ")".
+		let url = part;
+		while (/[.,;:!?'\]]$/.test(url)
+			|| (url.endsWith(')') && url.split(')').length > url.split('(').length)) url = url.slice(0, -1);
+		let valid = true;
+		try { new URL(url); } catch (e) { valid = false; }
+		if (!valid) { el.append(part); return; }
+		const a = document.createElement('a');
+		a.href = url;
+		a.target = '_blank';
+		a.rel = 'noopener nofollow ugc';
+		a.textContent = url;
+		el.append(a, part.slice(url.length));
+	});
+}
+
 function showSheet(meta, item) {
 	if (!document.getElementById('ovg-sheet')) return;
 	const pose = { meta: meta, item: item };
@@ -543,7 +564,7 @@ function showSheet(meta, item) {
 		const label = document.createElement('h3');
 		label.textContent = f.label;
 		const text = document.createElement('p');
-		text.textContent = f.text;
+		appendLinkedText(text, f.text);
 		row.append(label, text);
 		fields.append(row);
 	});

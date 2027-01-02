@@ -404,6 +404,11 @@ body.ovg-sheet-open #ovg-sheet {
     overflow-wrap: anywhere;
 }
 
+.ovg-sheet-field a {
+    color: #a5b4fc;
+    text-decoration: underline;
+}
+
 /* Desktop: top trio and bottom row grouped at the centre. The badge gets a fixed
    width so the map and record buttons can sit either side of it. Record button
    styles are inline (tour-recorder.js), hence !important. Its top is reset too:

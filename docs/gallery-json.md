@@ -209,7 +209,7 @@ An object `title` never carries the `ID #N` prefix.
 - Write the string form when no field has a value and no other key is present (such as [`panel`](#text-panels)), the object form otherwise.
 - Keep unknown keys, and `fields` values whose id isn't listed, through a load/save round-trip.
 - Limits (enforced by editors, not by hosted storage): 5 fields, 24-character labels, and 2,000 characters per artwork across title + subtitle + all field values, counted as code points (`Array.from(s).length`).
-- Values are plain text. Line breaks are kept; no markup, no Markdown, no auto-linking.
+- Values are plain text. Line breaks are kept; no markup, no Markdown. The viewer shows `http://` and `https://` URLs in them as links that open in a new tab.
 
 **What the viewer shows**
 

@@ -1,7 +1,7 @@
 <img width="1234" height="653" alt="An OpenVGal gallery with the viewer controls" src="docs/images/hero.jpg" />
 
 
-# OpenVGal v5.9.2
+# OpenVGal v5.9.3
 
 **OpenVGal is a 3D exhibition builder and hosting service for artists, galleries, schools and museums.** Drop folders of images into the [builder](https://openvgal.com/create) and each folder becomes a room, hung and lit automatically, that people walk through in any web browser. No code, no 3D skills, no install, and no account needed to build.
 
